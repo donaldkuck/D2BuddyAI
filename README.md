@@ -166,7 +166,7 @@ Piper 接入的关键坑（已解决）：sherpa-onnx v2 移除了内置 espeak 
  BP 阶段 draft 会被结构化解析（队伍2/3已选+禁用），`DraftChanged` 触发阵容推荐：
  按总体胜率+对敌方对抗均值+与己方组合均值+位置缺口（支持/核心位）打分出候选名单，
  prompt 约束模型只能从名单里选并引用数据；选人阶段提问也走同一推荐 prompt。已用模拟选人帧验证。
-**截图感知（已接入提问链路）**：`[vision] enabled=true` 且构建带 `--features voice-vision` 时，玩家提问会先**全屏截图并裁剪到 Dota 2 窗口**（窗口外桌面内容不进分析），本地同时做两项分析并转成文字注入 prompt：小地图 3x3 网格彩色像素活动、记分板敌方装备图标模板匹配（48 件常见装备图标从 Steam CDN 缓存到 `models/item-icons/`，分数≥0.82 才报告）。截图不上传、失败自动降级；需宿主 App 的系统“屏幕录制”权限。几何参数（`minimap_roi`/`scoreboard_*`）为估计值，对局中可用 `--vision-test --vision-save cap.png` 存图校准。兵线深度/主画面敌方英雄精细识别为后续迭代。`provider="vlm"` 时改走视觉大模型（OpenAI 兼容接口，发送行为在日志中明示）：任意分辨率/UI 布局免校准，还能理解主画场景（当前可见敌方英雄、兵线位置等），代价是联网、按图计费、约 1~3 秒额外延迟与小图标误读风险；失败自动降级本地 CV。VLM 专用配置见 `config.example.toml` 的 `[vision]` 段，留空时继承 `[llm]` 配置（注意文本模型不一定支持图片）。
+**截图感知（已接入提问链路）**：`[vision] enabled=true` 且构建带 `--features voice-vision` 时，玩家提问会先**全屏截图并裁剪到 Dota 2 窗口**（窗口外桌面内容不进分析），本地同时做两项分析并转成文字注入 prompt：小地图 3x3 网格彩色像素活动、记分板敌方装备图标模板匹配（48 件常见装备图标从 Steam CDN 缓存到 `models/item-icons/`，分数≥0.82 才报告）。截图不上传、失败自动降级；需宿主 App 的系统“屏幕录制”权限。几何参数（`minimap_roi`/`scoreboard_*`）为估计值，对局中可用 `--vision-test --vision-save cap.png` 存图校准。兵线深度/主画面敌方英雄精细识别为后续迭代。`provider="vlm"` 时改走视觉大模型（OpenAI 兼容接口，发送行为在日志中明示）：任意分辨率/UI 布局免校准，还能理解主画场景（当前可见敌方英雄、兵线位置等），代价是联网、按图计费、约 1~3 秒额外延迟与小图标误读风险；失败自动降级本地 CV。VLM 专用配置见 `config.example.toml` 的 `[vision]` 段，留空时继承 `[llm]` 配置；DeepSeek 官方接口只有 `deepseek-flash` 支持图片（`deepseek-v4-pro` 不支持），继承到文本模型名时代码会自动切到 `deepseek-flash`（已用真实 Key 实测读图通过，每图上限约 1024 tokens）。
 **回声消除已实现**（Sonora 纯 Rust AEC3）：播放回调把实际播出样本同步写入回采缓冲，泵送线程取走重采样到 16k 与麦克风音频一起过 AEC 再进 VAD；合成测试（已知 120ms 延迟回声）ERLE 48dB、谐波近端语音保留约一半能量。流式播放后端若切 Piper，运行时需系统 `espeak-ng`
 （`brew install espeak-ng`，正式分发时需一并打包）。
 

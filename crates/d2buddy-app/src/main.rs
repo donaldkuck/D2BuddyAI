@@ -462,6 +462,16 @@ fn resolve_vlm_settings(config: &AppConfig) -> std::result::Result<(String, Stri
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| config.llm.model.clone());
+    // DeepSeek 官方接口：只有 deepseek-flash 支持图片输入（deepseek-v4-pro 不支持），
+    // 若继承到的是 deepseek-chat / v4-pro 等文本名，自动切换到 deepseek-flash。
+    let model = if base.contains("api.deepseek.com")
+        && model != "deepseek-flash"
+        && model != "deepseek-v4-flash-vision-exp"
+    {
+        "deepseek-flash".to_string()
+    } else {
+        model
+    };
     let key_env = config
         .vision
         .vlm_api_key_env

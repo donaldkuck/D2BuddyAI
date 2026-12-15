@@ -67,4 +67,6 @@ provider = "local_cv"
 # vlm_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 # vlm_model = "qwen-vl-max"
 # vlm_api_key_env = "DASHSCOPE_API_KEY"
+# DeepSeek: vlm_base_url = "https://api.deepseek.com"，模型用 "deepseek-flash"
+# （deepseek-v4-pro 不支持图片；继承到文本模型名时代码会自动切到 deepseek-flash）。
 minimap_interval_sec = 4
