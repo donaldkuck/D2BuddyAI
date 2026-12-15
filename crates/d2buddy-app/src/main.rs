@@ -12,11 +12,13 @@
 //! 控制台文本输出走通采集 -> 差分 -> 知识库 -> 提示 的完整数据闭环。
 
 use anyhow::{bail, Context, Result};
-use d2buddy_core::{GameEvent, GameSnapshot, StateMachine, TriggerConfig, STATE_POST_GAME};
+use d2buddy_core::{
+    GameEvent, GameSnapshot, StateMachine, TriggerConfig, STATE_HERO_SELECTION, STATE_POST_GAME,
+};
 use d2buddy_gsi::GsiPayload;
 use d2buddy_llm::{
-    build_live_chat_prompt, build_postgame_chat_prompt, ChatPrompt, HttpLlm, HttpLlmConfig,
-    MockLlm, TextLlm, UnconfiguredLlm,
+    build_bp_chat_prompt, build_live_chat_prompt, build_postgame_chat_prompt, ChatPrompt, HttpLlm,
+    HttpLlmConfig, MockLlm, TextLlm, UnconfiguredLlm,
 };
 use d2buddy_meta::MetaStore;
 use serde::Deserialize;
@@ -901,6 +903,53 @@ impl GameContext {
         Self { sm: StateMachine::new(TriggerConfig::default()), latest: None }
     }
 
+    /// 当前是否处于 BP/选人阶段（有草稿阵容或游戏状态为选择阶段）。
+    fn is_draft_phase(&self) -> bool {
+        self.latest
+            .as_ref()
+            .map(|s| {
+                s.game_state.as_deref() == Some(STATE_HERO_SELECTION)
+                    || !s.all_draft_picks().is_empty()
+            })
+            .unwrap_or(false)
+    }
+
+    /// 判定己方/敌方阵容：优先 player.team，其次自身英雄在草稿中的归属，
+    /// 都未知时默认 team2 为己方（prompt 中前端阵容标注会保留队伍名供模型参考）。
+    fn sides(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let Some(snap) = &self.latest else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let own_radiant: Option<bool> = match snap.player_team.as_deref() {
+            Some("radiant") => Some(true),
+            Some("dire") => Some(false),
+            _ => match &snap.hero_name {
+                Some(h) if snap.draft_team2_picks.contains(h) => Some(true),
+                Some(h) if snap.draft_team3_picks.contains(h) => Some(false),
+                _ => None,
+            },
+        };
+        if own_radiant == Some(false) {
+            (
+                snap.draft_team3_picks.clone(),
+                snap.draft_team2_picks.clone(),
+                snap.draft_bans.clone(),
+            )
+        } else {
+            (
+                snap.draft_team2_picks.clone(),
+                snap.draft_team3_picks.clone(),
+                snap.draft_bans.clone(),
+            )
+        }
+    }
+
+    fn bp_prompt(&self, store: &MetaStore, question: Option<&str>) -> ChatPrompt {
+        let (ally, enemy, banned) = self.sides();
+        let snap = self.latest.as_ref().expect("bp prompt requires latest snapshot");
+        build_bp_chat_prompt(snap, store, &ally, &enemy, &banned, question)
+    }
+
     fn summary(&self, store: &MetaStore) -> Option<String> {
         self.latest.as_ref().map(|s| {
             let hero = s.hero_name.as_deref().and_then(|n| store.hero(n));
@@ -921,6 +970,11 @@ impl GameContext {
         );
         if matches!(&event, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME) {
             return Some(build_postgame_chat_prompt(&snap, hero_meta, store));
+        }
+        if snap.game_state.as_deref() == Some(STATE_HERO_SELECTION)
+            || !snap.all_draft_picks().is_empty()
+        {
+            return Some(self.bp_prompt(store, None));
         }
         let mut prompt = build_live_chat_prompt(&snap, hero_meta, store);
         let desc = describe_game_event(&event, &snap);
@@ -1081,7 +1135,11 @@ async fn run_voice_listen(
                     break p;
                 }
                 if let Some(t) = pending_text.take() {
-                    break build_question_prompt(&t, game_ctx.summary(store).as_deref(), store);
+                    break if game_ctx.is_draft_phase() {
+                        game_ctx.bp_prompt(store, Some(&t))
+                    } else {
+                        build_question_prompt(&t, game_ctx.summary(store).as_deref(), store)
+                    };
                 }
                 tokio::select! {
                     biased;

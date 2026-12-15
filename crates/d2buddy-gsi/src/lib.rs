@@ -77,8 +77,32 @@ pub struct GsiPlayer {
     pub gold_reliable: Option<i32>,
     #[serde(default)]
     pub gold_unreliable: Option<i32>,
+    /// 队伍表示在不同版本可能是字符串（"radiant"）或数字（2/3），
+    /// 用宽容类型避免类型不匹配导致整帧解析失败，上层再归一化。
     #[serde(default)]
-    pub team: Option<String>,
+    pub team: Option<serde_json::Value>,
+}
+
+/// 把 GSI 的 team 值归一化为 "radiant" / "dire"（无法识别时 None）。
+pub fn normalize_team(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => {
+            let low = s.trim().to_ascii_lowercase();
+            if low.contains("radiant") || low == "2" {
+                Some("radiant".into())
+            } else if low.contains("dire") || low == "3" {
+                Some("dire".into())
+            } else {
+                None
+            }
+        }
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(2) => Some("radiant".into()),
+            Some(3) => Some("dire".into()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -186,6 +210,59 @@ pub fn parse_payload(bytes: &[u8]) -> Result<GsiPayload> {
 /// 草稿部分的变更指纹：相同选人重复推送时指纹不变，选人变更时指纹变化。
 pub fn draft_fingerprint(payload: &GsiPayload) -> Option<String> {
     payload.draft.as_ref().map(|d| d.to_string())
+}
+
+/// 结构化草稿信息（从原始 draft JSON 提取英雄序列）。
+/// 官方示例结构为 `team2/team3` 下的 `picks`/`bans` 数组，但不同版本字段可能漂移，
+/// 因此这里做通用递归提取：收集所有 `npc_dota_hero_*` 字符串，
+/// 按祖先键名是否含 "ban" 分类、team2/team3 归队（无队伍键的归入 team2 池）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DraftInfo {
+    /// team2（Radiant）在选英雄内部名（完整 npc_ 名），保持出现顺序、去重。
+    pub team2_picks: Vec<String>,
+    /// team3（Dire）已选英雄。
+    pub team3_picks: Vec<String>,
+    /// 双方全部禁用英雄（不分队）。
+    pub bans: Vec<String>,
+}
+
+pub fn parse_draft(value: &serde_json::Value) -> DraftInfo {
+    fn push_unique(v: &mut Vec<String>, s: &str) {
+        if !v.iter().any(|x| x == s) {
+            v.push(s.to_string());
+        }
+    }
+    fn walk(v: &serde_json::Value, path: &mut Vec<String>, out: &mut DraftInfo) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map {
+                    path.push(k.clone());
+                    walk(val, path, out);
+                    path.pop();
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, path, out);
+                }
+            }
+            serde_json::Value::String(s) if s.starts_with("npc_dota_hero_") => {
+                let in_bans = path.iter().any(|p| p.to_ascii_lowercase().contains("ban"));
+                if in_bans {
+                    push_unique(&mut out.bans, s);
+                } else if path.iter().any(|p| p == "team3") {
+                    push_unique(&mut out.team3_picks, s);
+                } else {
+                    // team2 或未标注队伍：归入 team2 池（己方判定在上层结合 player.team 再修正）。
+                    push_unique(&mut out.team2_picks, s);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = DraftInfo::default();
+    walk(value, &mut Vec::new(), &mut out);
+    out
 }
 
 pub fn build_router(tx: mpsc::Sender<GsiPayload>) -> Router {
@@ -518,6 +595,26 @@ mod tests {
         assert!(paths.contains(&expect_root), "paths={paths:?}");
         assert!(paths.contains(&expect_lib), "paths={paths:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_draft_extracts_teams_and_bans() {
+        let v: serde_json::Value = serde_json::json!({
+            "team2": {"picks": ["npc_dota_hero_antimage"], "bans": ["npc_dota_hero_medusa"]},
+            "team3": {"picks": ["npc_dota_hero_axe", "npc_dota_hero_antimage"]}
+        });
+        let d = parse_draft(&v);
+        assert_eq!(d.team2_picks, vec!["npc_dota_hero_antimage"]);
+        // team3 里的 antimage 是另一队同名不可能出现，但去重逻辑独立于队伍：
+        // 同名在不同队各自保留，不在 bans 里。
+        assert!(d.team3_picks.contains(&"npc_dota_hero_axe".to_string()));
+        assert_eq!(d.bans, vec!["npc_dota_hero_medusa"]);
+        // 非法结构不 panic。
+        assert_eq!(parse_draft(&serde_json::json!(null)), DraftInfo::default());
+        // team 归一化：字符串与数字两种表示。
+        assert_eq!(normalize_team(&serde_json::json!("radiant")).as_deref(), Some("radiant"));
+        assert_eq!(normalize_team(&serde_json::json!(3)).as_deref(), Some("dire"));
+        assert_eq!(normalize_team(&serde_json::json!("unknown")), None);
     }
 
     #[test]

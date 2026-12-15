@@ -9,7 +9,7 @@
 //! 待办（后续里程碑）：神符/肉山窗口提醒需要用 `meta` 的 `global_constants`
 //! 做时钟窗口判断；BP 结构化解析依赖 Sprint 0 的真实 GSI 草稿样本。
 
-use d2buddy_gsi::{draft_fingerprint, GsiPayload};
+use d2buddy_gsi::{draft_fingerprint, normalize_team, parse_draft, GsiPayload};
 use d2buddy_meta::HeroMeta;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -36,6 +36,20 @@ pub struct GameSnapshot {
     /// 已去除 `item_` 前缀的内部名，顺序与 GSI 槽位一致。
     pub items: Vec<String>,
     pub draft_fingerprint: Option<String>,
+    /// 归一化后的己方队伍："radiant" / "dire"（无法识别为 None）。
+    pub player_team: Option<String>,
+    /// 草稿结构化结果（team2=Radiant, team3=Dire；未标注队伍归入 team2）。
+    pub draft_team2_picks: Vec<String>,
+    pub draft_team3_picks: Vec<String>,
+    pub draft_bans: Vec<String>,
+}
+
+impl GameSnapshot {
+    pub fn all_draft_picks(&self) -> Vec<String> {
+        let mut out = self.draft_team2_picks.clone();
+        out.extend(self.draft_team3_picks.iter().cloned());
+        out
+    }
 }
 
 impl From<&GsiPayload> for GameSnapshot {
@@ -57,6 +71,24 @@ impl From<&GsiPayload> for GameSnapshot {
             gold: player.and_then(|pl| pl.gold),
             items: hero.map(|h| h.owned_items()).unwrap_or_default(),
             draft_fingerprint: draft_fingerprint(p),
+            player_team: player
+                .and_then(|pl| pl.team.as_ref())
+                .and_then(normalize_team),
+            draft_team2_picks: p
+                .draft
+                .as_ref()
+                .map(|d| parse_draft(d).team2_picks)
+                .unwrap_or_default(),
+            draft_team3_picks: p
+                .draft
+                .as_ref()
+                .map(|d| parse_draft(d).team3_picks)
+                .unwrap_or_default(),
+            draft_bans: p
+                .draft
+                .as_ref()
+                .map(|d| parse_draft(d).bans)
+                .unwrap_or_default(),
         }
     }
 }
@@ -311,6 +343,29 @@ pub fn summarize(snapshot: &GameSnapshot, hero_meta: Option<&HeroMeta>) -> Strin
         "[{clock}] {display} {level}级 KDA {kda} GPM {} 装备: {items}",
         snapshot.gpm.map_or("?".into(), |g| g.to_string())
     );
+    if !snapshot.draft_team2_picks.is_empty()
+        || !snapshot.draft_team3_picks.is_empty()
+        || !snapshot.draft_bans.is_empty()
+    {
+        let short = |names: &[String]| -> String {
+            names
+                .iter()
+                .map(|n| n.strip_prefix("npc_dota_hero_").unwrap_or(n))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if !snapshot.draft_team2_picks.is_empty() {
+            parts.push(format!("队伍2[{}]", short(&snapshot.draft_team2_picks)));
+        }
+        if !snapshot.draft_team3_picks.is_empty() {
+            parts.push(format!("队伍3[{}]", short(&snapshot.draft_team3_picks)));
+        }
+        if !snapshot.draft_bans.is_empty() {
+            parts.push(format!("禁用[{}]", short(&snapshot.draft_bans)));
+        }
+        text.push_str(&format!(" 阵容:{} ", parts.join(" ")));
+    }
     if let Some(meta) = hero_meta {
         if let Some(wr) = meta.win_rate {
             text.push_str(&format!(" meta={}级胜率{:.1}%", meta.tier.as_deref().unwrap_or("?"), wr * 100.0));
@@ -416,6 +471,23 @@ mod tests {
         assert_eq!(sm.ingest(base(6, true, &[]), t0 + Duration::from_secs(5)).len(), 1);
         let ev = sm.ingest(base(6, true, &["bfury"]), t0 + Duration::from_secs(10));
         assert!(ev.is_empty(), "global interval should suppress, got {ev:?}");
+    }
+
+    #[test]
+    fn draft_parsed_into_snapshot() {
+        let s = snap(
+            r#"{"map":{"game_state":"DOTA_GAMERULES_STATE_HERO_SELECTION","clock_time":0},
+                "player":{"team":2},
+                "draft":{"team2":{"picks":["npc_dota_hero_antimage"],"bans":["npc_dota_hero_medusa"]},
+                         "team3":{"picks":["npc_dota_hero_axe"]}}}"#,
+        );
+        assert_eq!(s.player_team.as_deref(), Some("radiant"));
+        assert_eq!(s.draft_team2_picks, vec!["npc_dota_hero_antimage"]);
+        assert_eq!(s.draft_team3_picks, vec!["npc_dota_hero_axe"]);
+        assert_eq!(s.draft_bans, vec!["npc_dota_hero_medusa"]);
+        let text = summarize(&s, None);
+        assert!(text.contains("队伍2[antimage]"), "{text}");
+        assert!(text.contains("禁用[medusa]"), "{text}");
     }
 
     #[test]

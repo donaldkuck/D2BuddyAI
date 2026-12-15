@@ -245,6 +245,15 @@ pub struct HeroMeta {
     pub stats: Option<HeroStats>,
 }
 
+/// BP 候选英雄及其推荐分数与理由（分数仅用于排序，理由引用真实样本统计）。
+#[derive(Debug, Clone)]
+pub struct BpCandidate {
+    /// 完整内部名（npc_dota_hero_*）。
+    pub hero: String,
+    pub score: f64,
+    pub reasons: Vec<String>,
+}
+
 /// 英雄内部名 -> 短名（去掉 npc_dota_hero_ 前缀），统计键用短名以缩短键身。
 pub fn hero_short_name(npc_name: &str) -> &str {
     npc_name.strip_prefix("npc_dota_hero_").unwrap_or(npc_name)
@@ -328,6 +337,120 @@ impl MetaStore {
         rows.sort_by(|a, b| a.1.win_rate.partial_cmp(&b.1.win_rate).unwrap_or(std::cmp::Ordering::Equal));
         rows.truncate(limit);
         rows
+    }
+
+    /// BP 候选推荐：对未被 pick/ban 的英雄按「总体胜率 + 对敌方阵容对抗均值 +
+    /// 与己方阵容组合均值 + 位置缺口补位」综合打分，返回前 8 名及理由。
+    /// 分数仅用于排序（非概率），理由里引用的是真实样本数据。
+    pub fn recommend_heroes(
+        &self,
+        ally: &[String],
+        enemy: &[String],
+        banned: &[String],
+    ) -> Vec<BpCandidate> {
+        let unavailable: std::collections::HashSet<&str> = ally
+            .iter()
+            .chain(enemy.iter())
+            .chain(banned.iter())
+            .map(|s| s.as_str())
+            .collect();
+        let ally_roles: std::collections::HashSet<&str> = ally
+            .iter()
+            .filter_map(|n| self.hero(n))
+            .flat_map(|h| h.primary_roles.iter().map(|r| r.as_str()))
+            .collect();
+        let lacks_support = !ally_roles.iter().any(|r| matches!(*r, "Support" | "pos_4" | "pos_5"));
+        let lacks_carry = !ally_roles.iter().any(|r| matches!(*r, "Carry" | "pos_1"));
+
+        let mut candidates: Vec<BpCandidate> = Vec::new();
+        for (name, hero) in &self.data.heroes {
+            if unavailable.contains(name.as_str()) {
+                continue;
+            }
+            let mut score = 0.0f64;
+            let mut reasons: Vec<String> = Vec::new();
+            if let Some(stats) = &hero.stats {
+                if let Some(wr) = stats.win_rate {
+                    score += (wr - 0.5) * 40.0;
+                    if wr >= 0.53 {
+                        reasons.push(format!("总体胜率{:.1}%", wr * 100.0));
+                    }
+                }
+            }
+            // 对抗均值（仅统计有样本的对手）+ 最佳一条作理由。
+            let mut m_sum = 0.0f64;
+            let mut m_count = 0usize;
+            let mut best_matchup: Option<(&str, &MatchupStat)> = None;
+            for e in enemy {
+                if let Some(m) = self.matchup(name, e) {
+                    if m.games >= 30 {
+                        m_sum += m.win_rate - 0.5;
+                        m_count += 1;
+                        if best_matchup.map(|(_, b)| m.win_rate > b.win_rate).unwrap_or(true) {
+                            best_matchup = Some((e.as_str(), m));
+                        }
+                    }
+                }
+            }
+            if m_count > 0 {
+                score += (m_sum / m_count as f64) * 60.0;
+            }
+            if let Some((e, m)) = best_matchup {
+                if m.win_rate >= 0.53 {
+                    reasons.push(format!(
+                        "对{}胜率{:.0}%({}场)",
+                        hero_short_name(e),
+                        m.win_rate * 100.0,
+                        m.games
+                    ));
+                }
+            }
+            // 组合均值（与己方已选英雄同队胜率）。
+            let mut s_sum = 0.0f64;
+            let mut s_count = 0usize;
+            let mut best_synergy: Option<(&str, &MatchupStat)> = None;
+            for a in ally {
+                if let Some(s) = self.synergy(name, a) {
+                    if s.games >= 20 {
+                        s_sum += s.win_rate - 0.5;
+                        s_count += 1;
+                        if best_synergy.map(|(_, b)| s.win_rate > b.win_rate).unwrap_or(true) {
+                            best_synergy = Some((a.as_str(), s));
+                        }
+                    }
+                }
+            }
+            if s_count > 0 {
+                score += (s_sum / s_count as f64) * 40.0;
+            }
+            if let Some((a, s)) = best_synergy {
+                if s.win_rate >= 0.54 {
+                    reasons.push(format!(
+                        "与{}同队胜率{:.0}%({}场)",
+                        hero_short_name(a),
+                        s.win_rate * 100.0,
+                        s.games
+                    ));
+                }
+            }
+            let has_role = |want: &str| hero.primary_roles.iter().any(|r| r == want);
+            if lacks_support && has_role("Support") {
+                score += 3.0;
+                reasons.push("补阵容支持位".into());
+            }
+            if lacks_carry && (has_role("Carry") || has_role("pos_1")) {
+                score += 3.0;
+                reasons.push("补核心输出位".into());
+            }
+            candidates.push(BpCandidate { hero: name.clone(), score, reasons });
+        }
+        candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates.truncate(8);
+        candidates
     }
 
     pub fn item(&self, internal_name: &str) -> Option<&ItemMeta> {
@@ -443,6 +566,40 @@ mod tests {
         let weak = store.weak_matchups("npc_dota_hero_antimage", 30, 3);
         assert_eq!(weak.len(), 1);
         assert_eq!(weak[0].0, "npc_dota_hero_axe");
+    }
+
+    #[test]
+    fn recommend_heroes_excludes_picked_and_banned() {
+        let store = MetaStore::load_from_str(
+            r#"{"patch_version":"7.42a","valid_items":[],
+                "heroes":{
+                  "npc_dota_hero_antimage":{"stats":{"win_rate":0.48,"pub_pick":1000}},
+                  "npc_dota_hero_axe":{"stats":{"win_rate":0.52,"pub_pick":1000}},
+                  "npc_dota_hero_crystal_maiden":{"primary_roles":["Support"],
+                    "stats":{"win_rate":0.54,"pub_pick":1000}},
+                  "npc_dota_hero_storm_spirit":{"stats":{"win_rate":0.52,"pub_pick":1000}},
+                  "npc_dota_hero_medusa":{"stats":{"win_rate":0.60,"pub_pick":1000}}
+                },
+                "matchups":{
+                  "crystal_maiden>axe":{"games":50,"wins":30,"win_rate":0.6},
+                  "storm_spirit>axe":{"games":50,"wins":20,"win_rate":0.4}
+                },
+                "synergies":{
+                  "antimage+crystal_maiden":{"games":80,"wins":44,"win_rate":0.55}
+                }}"#,
+        )
+        .unwrap();
+        let cands = store.recommend_heroes(
+            &["npc_dota_hero_antimage".into()],
+            &["npc_dota_hero_axe".into()],
+            &["npc_dota_hero_medusa".into()],
+        );
+        let names: Vec<&str> = cands.iter().map(|c| c.hero.as_str()).collect();
+        assert!(!names.contains(&"npc_dota_hero_medusa"), "banned excluded: {names:?}");
+        assert!(!names.contains(&"npc_dota_hero_antimage"), "picked excluded");
+        assert_eq!(cands[0].hero, "npc_dota_hero_crystal_maiden", "cands={cands:?}");
+        assert!(cands[0].reasons.iter().any(|r| r.contains("支持位")));
+        assert!(cands[0].reasons.iter().any(|r| r.contains("同队胜率")), "{:?}", cands[0].reasons);
     }
 
     #[test]

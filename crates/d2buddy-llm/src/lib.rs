@@ -488,6 +488,72 @@ pub fn build_postgame_chat_prompt(
     prompt
 }
 
+/// BP 选人 prompt：注入双方阵容、禁用、以及按统计打分出的候选名单（附理由）。
+/// 候选由 `MetaStore::recommend_heroes` 计算（胜率/对抗/组合/位置缺口），
+/// prompt 明确约束只能从名单里选，避免模型凭记忆乱推荐。
+pub fn build_bp_chat_prompt(
+    snapshot: &GameSnapshot,
+    store: &MetaStore,
+    ally: &[String],
+    enemy: &[String],
+    banned: &[String],
+    question: Option<&str>,
+) -> ChatPrompt {
+    let summary = d2buddy_core::summarize(snapshot, None);
+    let system = format!(
+        "{SYSTEM_RULES}\n\
+         当前补丁版本: {}\n\
+         你现在协助玩家在选人阶段挑英雄。只能从下方候选名单中推荐英雄，\
+         理由必须引用名单里给出的胜率/对抗/组合数据，不要编造未给出的数字，\
+         不要推荐已被 pick 或 ban 的英雄。",
+        store.patch_version()
+    );
+    let short = |names: &[String]| -> String {
+        if names.is_empty() {
+            "无".to_string()
+        } else {
+            names
+                .iter()
+                .map(|n| d2buddy_meta::hero_short_name(n))
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+    };
+    let mut user = format!(
+        "局势摘要:{summary}\n己方已选: {}\n敌方已选: {}\n已禁用: {}",
+        short(ally),
+        short(enemy),
+        short(banned)
+    );
+    let candidates = store.recommend_heroes(ally, enemy, banned);
+    if candidates.is_empty() {
+        user.push_str("\n候选名单: 无（阵容已满或数据不足）");
+    } else {
+        user.push_str("\n候选名单（按综合评分排序）:");
+        for c in &candidates {
+            let display = store
+                .hero(&c.hero)
+                .map(|h| h.display_name.as_str())
+                .unwrap_or("?");
+            user.push_str(&format!(
+                "\n- {}({}): {}",
+                display,
+                d2buddy_meta::hero_short_name(&c.hero),
+                if c.reasons.is_empty() {
+                    format!("评分{:.1}", c.score)
+                } else {
+                    format!("评分{:.1} 理由: {}", c.score, c.reasons.join("; "))
+                }
+            ));
+        }
+    }
+    if let Some(q) = question {
+        user.push_str(&format!("\n玩家语音提问: {q}"));
+    }
+    user.push_str("\n结合双方阵容选出最适合的一个英雄，用一到两句口语化的话给出选择和具体理由。");
+    ChatPrompt { system, user }
+}
+
 /// 旧版单字符串入口（保持兼容：调试输出/Mock 解析路径）。
 pub fn build_live_prompt(
     snapshot: &GameSnapshot,
@@ -562,6 +628,47 @@ mod tests {
         assert!(chat.user.contains("axe"), "user: {}", chat.user);
         let out2 = MockLlm.complete_chat(&chat).await.unwrap();
         assert!(out2.contains("Mock教练"));
+    }
+
+    #[test]
+    fn bp_prompt_lists_candidates_excludes_banned() {
+        let store = MetaStore::load_from_str(
+            r#"{"patch_version":"7.42a","valid_items":[],
+                "heroes":{
+                  "npc_dota_hero_crystal_maiden":{"display_name":"Crystal Maiden",
+                    "primary_roles":["Support"],"stats":{"win_rate":0.54,"pub_pick":1000}},
+                  "npc_dota_hero_storm_spirit":{"display_name":"Storm Spirit",
+                    "stats":{"win_rate":0.52,"pub_pick":1000}},
+                  "npc_dota_hero_medusa":{"display_name":"Medusa",
+                    "stats":{"win_rate":0.60,"pub_pick":1000}}
+                },
+                "matchups":{"crystal_maiden>axe":{"games":50,"wins":30,"win_rate":0.6}},
+                "synergies":{"antimage+crystal_maiden":{"games":80,"wins":44,"win_rate":0.55}}}"#,
+        )
+        .unwrap();
+        let snap = GameSnapshot {
+            game_state: Some("DOTA_GAMERULES_STATE_HERO_SELECTION".into()),
+            ..Default::default()
+        };
+        let prompt = build_bp_chat_prompt(
+            &snap,
+            &store,
+            &["npc_dota_hero_antimage".into()],
+            &["npc_dota_hero_axe".into()],
+            &["npc_dota_hero_medusa".into()],
+            Some("我玩什么好"),
+        );
+        assert!(prompt.user.contains("Crystal Maiden"), "user: {}", prompt.user);
+        assert!(prompt.user.contains("玩家语音提问: 我玩什么好"), "user: {}", prompt.user);
+        let candidates_section = prompt
+            .user
+            .split("候选名单")
+            .nth(1)
+            .unwrap_or("");
+        assert!(
+            !candidates_section.contains("Medusa"),
+            "banned hero must not be a candidate: {candidates_section}"
+        );
     }
 
     #[tokio::test]
