@@ -379,9 +379,9 @@ async fn handle_snapshot(
     for event in &events {
         let is_postgame = matches!(event, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME);
         let prompt = if is_postgame {
-            build_postgame_chat_prompt(&snapshot, hero_meta, &store)
+            build_postgame_chat_prompt(&snapshot, hero_meta, &store, &[])
         } else {
-            build_live_chat_prompt(&snapshot, hero_meta, &store)
+            build_live_chat_prompt(&snapshot, hero_meta, &store, &[])
         };
         let core_note = match event {
             GameEvent::ItemAcquired { item } if d2buddy_core::is_core_item(hero_meta, item) => " ★核心装备成型",
@@ -889,6 +889,8 @@ struct GameContext {
     latest: Option<GameSnapshot>,
     /// 用户显式指定的模式口径（CLI --game-mode 或配置 game_mode，非 auto 时优先）。
     mode_override: Option<String>,
+    /// 最近一次非空草稿的双方阵容（draft 结束后 GSI 不再推送，靠它保持敌方信息）。
+    last_sides: Option<(Vec<String>, Vec<String>, Vec<String>)>,
 }
 
 #[cfg(feature = "voice-local")]
@@ -918,6 +920,7 @@ impl GameContext {
             sm: StateMachine::new(TriggerConfig::default()),
             latest: None,
             mode_override,
+            last_sides: None,
         }
     }
 
@@ -958,7 +961,7 @@ impl GameContext {
                 _ => None,
             },
         };
-        if own_radiant == Some(false) {
+        let current = if own_radiant == Some(false) {
             (
                 snap.draft_team3_picks.clone(),
                 snap.draft_team2_picks.clone(),
@@ -970,7 +973,14 @@ impl GameContext {
                 snap.draft_team3_picks.clone(),
                 snap.draft_bans.clone(),
             )
+        };
+        // 本帧草稿已空（对局中后段）时回退到最近一次非空草稿的阵容。
+        if current.0.is_empty() && current.1.is_empty() && current.2.is_empty() {
+            if let Some(last) = &self.last_sides {
+                return last.clone();
+            }
         }
+        current
     }
 
     fn bp_prompt(&self, store: &MetaStore, question: Option<&str>) -> ChatPrompt {
@@ -992,20 +1002,24 @@ impl GameContext {
         let hero_meta = snap.hero_name.as_deref().and_then(|n| store.hero(n));
         let events = self.sm.ingest(snap.clone(), Instant::now());
         self.latest = Some(snap.clone());
+        if !snap.all_draft_picks().is_empty() || !snap.draft_bans.is_empty() {
+            self.last_sides = Some(self.sides());
+        }
         let event = events.into_iter().next()?;
         println!(
             "[gsi->voice] 事件: {event:?} | {}",
             d2buddy_core::summarize(&snap, hero_meta)
         );
+        let (_ally, enemy, _banned) = self.sides();
         if matches!(&event, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME) {
-            return Some(build_postgame_chat_prompt(&snap, hero_meta, store));
+            return Some(build_postgame_chat_prompt(&snap, hero_meta, store, &enemy));
         }
         if snap.game_state.as_deref() == Some(STATE_HERO_SELECTION)
             || !snap.all_draft_picks().is_empty()
         {
             return Some(self.bp_prompt(store, None));
         }
-        let mut prompt = build_live_chat_prompt(&snap, hero_meta, store);
+        let mut prompt = build_live_chat_prompt(&snap, hero_meta, store, &enemy);
         let desc = describe_game_event(&event, &snap);
         prompt.user.push_str(&format!(
             "\n教练主动提醒事件: {desc}。请用一句简短口语化的话提醒玩家，不要复述事件名。"

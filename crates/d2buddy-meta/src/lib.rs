@@ -70,6 +70,35 @@ pub struct HeroStats {
     pub benchmarks: HeroBenchmarks,
     #[serde(default)]
     pub duration_win_rates: DurationWinRates,
+    /// 分路分布（Explorer 按 lane_role 聚合，解析比赛子集近 90 天，>=30 场）。
+    #[serde(default)]
+    pub lane_stats: Vec<LaneStat>,
+    /// 同英雄分阶段热门装备（OpenDota itemPopularity 的购买热度计数，
+    /// 不是单件胜率；按阶段降序，prompt 侧只取前几件）。
+    #[serde(default)]
+    pub item_popularity: Vec<HeroItemStat>,
+}
+
+/// 单个分路的样本与胜率。lane_role：1 安全路 / 2 中路 / 3 劣单路 / 4 打野 / 5 游走。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LaneStat {
+    #[serde(default)]
+    pub lane_role: u8,
+    #[serde(default)]
+    pub games: u64,
+    #[serde(default)]
+    pub win_rate: f64,
+}
+
+/// 分阶段热门装备条目（stage：start/early/mid/late，games 为购买该件的场次样本）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeroItemStat {
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub games: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -192,6 +221,9 @@ pub struct AbilityMeta {
     pub display_name: String,
     #[serde(default)]
     pub ultimate: bool,
+    /// 伤害类型（Magical/Physical/Pure，多个以 / 连接），用于对抗出装推断。
+    #[serde(default)]
+    pub damage_type: String,
     #[serde(default)]
     pub cooldowns: Vec<String>,
     #[serde(default)]
@@ -251,7 +283,18 @@ pub struct HeroMeta {
     pub stats: Option<HeroStats>,
 }
 
-/// BP 候选英雄及其推荐分数与理由（分数仅用于排序，理由引用真实样本统计）。
+/// 敌方威胁档案与对抗出装提示（由技能伤害类型/关键词 + 装备属性数据归纳）。
+#[derive(Debug, Clone)]
+pub struct CounterHint {
+    /// 敌方英雄完整内部名。
+    pub enemy: String,
+    /// 威胁标签（如"高法伤""位移/先手""召唤/幻象"）。
+    pub tags: Vec<String>,
+    /// 建议应对装备内部名（已按白名单过滤，按克制相关性排序）。
+    pub suggested_items: Vec<String>,
+}
+
+/// 英雄内部名 -> 短名（去掉 npc_dota_hero_ 前缀），统计键用短名以缩短键身。
 #[derive(Debug, Clone)]
 pub struct BpCandidate {
     /// 完整内部名（npc_dota_hero_*）。
@@ -512,6 +555,104 @@ impl MetaStore {
         candidates
     }
 
+    /// 搜索含某属性/说明关键词的白名单装备（内部名 -> 明细），按价格降序。
+    pub fn items_matching(&self, keyword: &str) -> Vec<(String, &ItemMeta)> {
+        let kw = keyword.to_ascii_lowercase();
+        let mut hits: Vec<(String, &ItemMeta)> = self
+            .data
+            .items
+            .iter()
+            .filter(|(name, it)| {
+                self.is_valid_item(name)
+                    && (it.attributes.iter().any(|a| a.to_ascii_lowercase().contains(&kw))
+                        || it.abilities.iter().any(|a| {
+                            a.title.to_ascii_lowercase().contains(&kw)
+                                || a.description.to_ascii_lowercase().contains(&kw)
+                        }))
+            })
+            .map(|(name, it)| (name.clone(), it))
+            .collect();
+        hits.sort_by_key(|(_, it)| std::cmp::Reverse(it.cost.unwrap_or(0)));
+        hits
+    }
+
+    /// 按敌方英雄的伤害构成与技能特点归纳威胁标签，并给出克制装备建议。
+    /// 这是启发式归纳（非实测克制胜率）：prompt 侧须表述为参考、结合实际对局确认。
+    pub fn counter_hints(&self, enemies: &[String]) -> Vec<CounterHint> {
+        const MAGIC_RESIST_KEYWORDS: [&str; 2] = ["magic resistance", "spell resistance"];
+        let mut out = Vec::new();
+        for enemy in enemies {
+            let Some(hero) = self.hero(enemy) else { continue };
+            let magic = hero
+                .abilities
+                .iter()
+                .filter(|a| a.damage_type.contains("Magical"))
+                .count();
+            let physical = hero
+                .abilities
+                .iter()
+                .filter(|a| a.damage_type.contains("Physical"))
+                .count();
+            let has_pure = hero.abilities.iter().any(|a| a.damage_type.contains("Pure"));
+            let has_mobility = hero.abilities.iter().any(|a| {
+                let hay = format!("{} {}", a.name, a.description).to_ascii_lowercase();
+                ["blink", "leap", "charge", "dash", "teleport", "hook", "rush"]
+                    .iter()
+                    .any(|k| hay.contains(k))
+            });
+            let has_summons = hero.abilities.iter().any(|a| {
+                let hay = a.description.to_ascii_lowercase();
+                hay.contains("summon") || hay.contains("illusion")
+            });
+            let mut tags: Vec<String> = Vec::new();
+            let mut suggested: Vec<String> = Vec::new();
+            let mut push_item = |name: &str| {
+                if self.is_valid_item(name) && !suggested.iter().any(|s| s == name) {
+                    suggested.push(name.to_string());
+                }
+            };
+            if magic >= 2 && magic >= physical {
+                tags.push("高法伤".into());
+                for kw in MAGIC_RESIST_KEYWORDS {
+                    for (name, _) in self.items_matching(kw).into_iter().take(2) {
+                        push_item(&name);
+                    }
+                }
+                for name in ["black_king_bar", "hood_of_defiance", "pipe_of_insight"] {
+                    push_item(name);
+                }
+            }
+            if physical >= 2 && physical > magic {
+                tags.push("高物理".into());
+                for (name, _) in self.items_matching("armor").into_iter().take(3) {
+                    push_item(&name);
+                }
+                for name in ["assault_cuirass", "shivas_guard"] {
+                    push_item(name);
+                }
+            }
+            if has_pure {
+                tags.push("含纯伤(魔抗无效)".into());
+                push_item("black_king_bar");
+            }
+            if has_mobility {
+                tags.push("位移/先手".into());
+                for name in ["blink", "force_staff", "shadow_blade"] {
+                    push_item(name);
+                }
+            }
+            if has_summons {
+                tags.push("召唤/幻象".into());
+                for name in ["bfury", "maelstrom", "mjollnir", "radiance"] {
+                    push_item(name);
+                }
+            }
+            suggested.truncate(4);
+            out.push(CounterHint { enemy: enemy.clone(), tags, suggested_items: suggested });
+        }
+        out
+    }
+
     pub fn item(&self, internal_name: &str) -> Option<&ItemMeta> {
         self.data.items.get(internal_name)
     }
@@ -585,7 +726,9 @@ mod tests {
           "stats": {"win_rate": 0.481, "pub_pick": 365333, "pro_win_rate": 0.54, "pro_pick": 11,
                     "bracket_win_rates": [0.49, 0.49, 0.48],
                     "benchmarks": {"gold_per_min": 608},
-                    "duration_win_rates": {"early": 0.45, "mid": 0.52, "late": 0.55}}
+                    "duration_win_rates": {"early": 0.45, "mid": 0.52, "late": 0.55},
+                    "lane_stats": [{"lane_role": 1, "games": 800, "win_rate": 0.49}],
+                    "item_popularity": [{"item": "bfury", "stage": "mid", "games": 145}]}
         }
       },
       "matchups": {
@@ -616,6 +759,9 @@ mod tests {
         // 动态统计查询：总体胜率、对抗矩阵、组合、弱势对线。
         let stats = store.hero_stats("npc_dota_hero_antimage").unwrap();
         assert_eq!(stats.win_rate, Some(0.481));
+        assert_eq!(stats.lane_stats[0].lane_role, 1);
+        assert_eq!(stats.item_popularity[0].item, "bfury");
+        assert_eq!(stats.item_popularity[0].stage, "mid");
         assert_eq!(store.matchup("npc_dota_hero_antimage", "npc_dota_hero_axe").unwrap().games, 62);
         assert_eq!(store.matchup("npc_dota_hero_axe", "npc_dota_hero_antimage").unwrap().wins, 35);
         assert_eq!(

@@ -99,6 +99,33 @@ def duration_rates(durations: list) -> dict:
     }
 
 
+def explorer_rows(sql: str, cache_name: str, fresh: bool) -> list:
+    """Explorer 查询，返回 rows；分钟限流时等待 65 秒重试（最多 3 次）。
+    Explorer 错误以 HTTP 200 + {"error": ...} 形式返回，需单独检查而非当数据缓存。"""
+    cache_path = CACHE_DIR / f"{cache_name}.json"
+    if cache_path.exists() and not fresh:
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("rows") is not None:
+                return cached["rows"]
+        except Exception:
+            pass
+    url = f"{API_BASE}/explorer?sql=" + urllib.parse.quote(sql)
+    for attempt in range(3):
+        try:
+            data = fetch_json(url, cache_name, True)
+        except Exception as e:
+            print(f"[warn] explorer query failed: {e}", file=sys.stderr)
+            return []
+        if isinstance(data, dict) and data.get("rows") is not None:
+            return data["rows"]
+        err = data.get("error") if isinstance(data, dict) else str(data)[:120]
+        print(f"[warn] explorer attempt {attempt + 1} error: {err}", file=sys.stderr)
+        if attempt < 2:
+            time.sleep(65)  # 分钟限流窗口
+    return []
+
+
 def fetch_synergies(fresh: bool) -> dict:
     """Explorer 一次聚合：近 90 天同队组合（解析比赛子集，>=20 场）。"""
     window_start = int(time.time()) - 90 * 86400
@@ -113,17 +140,26 @@ def fetch_synergies(fresh: bool) -> dict:
         f"AND m.start_time >= {window_start} AND m.duration>900 "
         "GROUP BY 1,2 HAVING count(*)>=20 ORDER BY games DESC LIMIT 2000"
     )
-    url = f"{API_BASE}/explorer?sql=" + urllib.parse.quote(sql)
-    try:
-        data = fetch_json(url, cache_name, fresh)
-    except Exception as e:
-        print(f"[warn] synergy explorer query failed: {e}", file=sys.stderr)
-        return {}
-    rows = data.get("rows") if isinstance(data, dict) else None
+    rows = explorer_rows(sql, cache_name, fresh)
     if not rows:
-        print(f"[warn] synergy explorer returned no rows: {str(data)[:200]}", file=sys.stderr)
         return {}
     return {"_rows": rows, "_window_start": window_start}
+
+
+def fetch_lane_stats(fresh: bool) -> list:
+    """Explorer 一次聚合：按英雄的 lane_role 分布（近 90 天，>=30 场）。
+    lane_role: 1 安全路 / 2 中路 / 3 劣单路 / 4 打野 / 5 游走（解析子集口径）。"""
+    window_start = int(time.time()) - 90 * 86400
+    cache_name = f"lane_{window_start // 86400}"
+    sql = (
+        "SELECT a.hero_id AS hero_id, a.lane_role AS lane_role, count(*) AS games, "
+        "sum(CASE WHEN (a.player_slot<128)=m.radiant_win THEN 1 ELSE 0 END) AS wins "
+        "FROM player_matches a JOIN matches m ON m.match_id=a.match_id "
+        f"WHERE m.start_time >= {window_start} AND m.duration>600 "
+        "AND a.lane_role BETWEEN 1 AND 5 "
+        "GROUP BY 1,2 HAVING count(*)>=30"
+    )
+    return explorer_rows(sql, cache_name, fresh)
 
 
 def short_name(npc_name: str) -> str:
@@ -150,6 +186,22 @@ def main() -> int:
         print("heroStats 返回异常，终止", file=sys.stderr)
         return 1
     id_to_name = {int(h["id"]): h["name"] for h in hero_stats_list if h.get("name")}
+
+    # item id -> 内部短名（itemPopularity 接口用数字 id，需要常量表映射）。
+    try:
+        const_items = fetch_json(
+            "https://raw.githubusercontent.com/odota/dotaconstants/master/build/items.json",
+            "constants_items",
+            args.fresh,
+        )
+        id_to_item = {
+            int(v["id"]): k
+            for k, v in const_items.items()
+            if isinstance(v, dict) and v.get("id")
+        }
+    except Exception as e:
+        print(f"[warn] constants items fetch failed, itemPopularity will be skipped: {e}", file=sys.stderr)
+        id_to_item = {}
 
     entries = hero_stats_list
     if args.limit_heroes:
@@ -214,6 +266,39 @@ def main() -> int:
             print(f"[warn] durations hero {hero_id} failed: {e}", file=sys.stderr)
             stats["duration_win_rates"] = {}
 
+        # 分阶段热门装备（购买热度计数，不是单件胜率；按阶段取前 5 件、至少 15 场样本）
+        try:
+            pops = fetch_json(
+                f"{API_BASE}/heroes/{hero_id}/itemPopularity",
+                f"itempop_{hero_id}",
+                args.fresh,
+            )
+            item_list = []
+            if isinstance(pops, dict) and id_to_item:
+                for src_key, stage in (
+                    ("start_game_items", "start"),
+                    ("early_game_items", "early"),
+                    ("mid_game_items", "mid"),
+                    ("late_game_items", "late"),
+                ):
+                    stage_map = pops.get(src_key) or {}
+                    ranked = sorted(stage_map.items(), key=lambda kv: -int(kv[1]))
+                    taken = 0
+                    for item_id_str, count in ranked:
+                        if int(count) < 15 or taken >= 5:
+                            break
+                        short = id_to_item.get(int(item_id_str))
+                        if not short:
+                            continue
+                        item_list.append(
+                            {"item": short, "stage": stage, "games": int(count)}
+                        )
+                        taken += 1
+            stats["item_popularity"] = item_list
+        except Exception as e:
+            print(f"[warn] itemPopularity hero {hero_id} failed: {e}", file=sys.stderr)
+            stats["item_popularity"] = []
+
         heroes_meta[npc]["stats"] = stats
         updated += 1
 
@@ -263,6 +348,29 @@ def main() -> int:
             "win_rate": round(wins / games, 4) if games else 0.0,
         }
 
+    # 分路分布合并进各英雄 stats（按场次降序，prompt 取前几条）。
+    lane_heroes = set()
+    for row in fetch_lane_stats(args.fresh):
+        npc_name = id_to_name.get(int(row.get("hero_id") or 0))
+        entry = heroes_meta.get(npc_name) if npc_name else None
+        stats_obj = (entry or {}).get("stats")
+        if stats_obj is None:
+            continue
+        games = int(row.get("games") or 0)
+        wins = int(row.get("wins") or 0)
+        stats_obj.setdefault("lane_stats", []).append(
+            {
+                "lane_role": int(row.get("lane_role") or 0),
+                "games": games,
+                "win_rate": round(wins / games, 4) if games else 0.0,
+            }
+        )
+        lane_heroes.add(npc_name)
+    for entry in heroes_meta.values():
+        st = entry.get("stats") or {}
+        if st.get("lane_stats"):
+            st["lane_stats"].sort(key=lambda x: -x["games"])
+
     meta["heroes"] = heroes_meta
     meta["matchups"] = matchups
     meta["synergies"] = synergies
@@ -274,7 +382,7 @@ def main() -> int:
     args.out.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(
         f"done: heroes_with_stats={updated} matchups={len(matchups)} "
-        f"synergies={len(synergies)} -> {args.out}"
+        f"synergies={len(synergies)} lane_heroes={len(lane_heroes)} -> {args.out}"
     )
     return 0
 

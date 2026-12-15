@@ -351,6 +351,7 @@ pub fn build_live_chat_prompt(
     snapshot: &GameSnapshot,
     hero_meta: Option<&HeroMeta>,
     store: &MetaStore,
+    enemy_heroes: &[String],
 ) -> ChatPrompt {
     let summary = d2buddy_core::summarize(snapshot, hero_meta);
     let system = format!(
@@ -463,6 +464,103 @@ pub fn build_live_chat_prompt(
             }
         }
     }
+    // 分路分布与同英雄常见出装（动态统计层）：分路样本来自解析比赛子集，
+    // 出装只是购买热度不是单件胜率，表述上保持参考口径。
+    if let Some(meta) = hero_meta {
+        if let Some(stats) = &meta.stats {
+            if !stats.lane_stats.is_empty() {
+                let label = |role: u8| match role {
+                    1 => "安全路",
+                    2 => "中路",
+                    3 => "劣单路",
+                    4 => "打野",
+                    5 => "游走",
+                    _ => "其他",
+                };
+                let total: u64 = stats.lane_stats.iter().map(|l| l.games).sum();
+                if total > 0 {
+                    let parts: Vec<String> = stats
+                        .lane_stats
+                        .iter()
+                        .take(3)
+                        .map(|l| {
+                            format!(
+                                "{} {:.0}%(胜率{:.0}%)",
+                                label(l.lane_role),
+                                l.games as f64 / total as f64 * 100.0,
+                                l.win_rate * 100.0
+                            )
+                        })
+                        .collect();
+                    user.push_str(&format!("\n分路分布(解析样本): {}", parts.join(" ")));
+                }
+            }
+            if !stats.item_popularity.is_empty() {
+                let mut stage_lines: Vec<String> = Vec::new();
+                for (stage, label) in [
+                    ("start", "起始"),
+                    ("early", "前期"),
+                    ("mid", "中期"),
+                    ("late", "后期"),
+                ] {
+                    let items: Vec<String> = stats
+                        .item_popularity
+                        .iter()
+                        .filter(|i| i.stage == stage)
+                        .take(3)
+                        .map(|i| {
+                            store
+                                .item(&i.item)
+                                .map(|it| it.display_name.clone())
+                                .unwrap_or_else(|| i.item.clone())
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        stage_lines.push(format!("{label}:{}", items.join("/")));
+                    }
+                }
+                if !stage_lines.is_empty() {
+                    user.push_str(&format!(
+                        "\n同英雄常见出装(分阶段热度): {}",
+                        stage_lines.join(" ")
+                    ));
+                }
+            }
+        }
+    }
+    // 敌方威胁与克制提示：按敌方技能伤害类型/特点 + 常见出装归纳（启发式，
+    // 敌方真实出装在迷雾中不可见，只能按其热门出装作先验推测）。
+    if !enemy_heroes.is_empty() {
+        let hints = store.counter_hints(enemy_heroes);
+        let mut lines: Vec<String> = Vec::new();
+        for hint in hints.iter().take(3) {
+            if hint.tags.is_empty() && hint.suggested_items.is_empty() {
+                continue;
+            }
+            let item_names: Vec<String> = hint
+                .suggested_items
+                .iter()
+                .map(|name| {
+                    store
+                        .item(name)
+                        .map(|it| format!("{}({})", it.display_name, name))
+                        .unwrap_or_else(|| name.clone())
+                })
+                .collect();
+            lines.push(format!(
+                "- {}: {}；参考装备: {}",
+                d2buddy_meta::hero_short_name(&hint.enemy),
+                hint.tags.join("/"),
+                item_names.join("、")
+            ));
+        }
+        if !lines.is_empty() {
+            user.push_str(&format!(
+                "\n敌方威胁与克制提示(由敌方技能与常见出装归纳，实际出装未知时仅作参考):\n{}",
+                lines.join("\n")
+            ));
+        }
+    }
     // 当前已出装备的属性行（内部名保留以便模型对应中文俗称）。
     let item_lines: Vec<String> = snapshot
         .items
@@ -490,8 +588,9 @@ pub fn build_postgame_chat_prompt(
     snapshot: &GameSnapshot,
     hero_meta: Option<&HeroMeta>,
     store: &MetaStore,
+    enemy_heroes: &[String],
 ) -> ChatPrompt {
-    let mut prompt = build_live_chat_prompt(snapshot, hero_meta, store);
+    let mut prompt = build_live_chat_prompt(snapshot, hero_meta, store, enemy_heroes);
     prompt.user.push_str(
         "\n请根据最终局势摘要写一份简短赛后复盘：\
          1) 本局关键转折点；2) 出装时机是否合理；3) 下一局可以改进的一件事。\
@@ -580,8 +679,9 @@ pub fn build_live_prompt(
     snapshot: &GameSnapshot,
     hero_meta: Option<&HeroMeta>,
     store: &MetaStore,
+    enemy_heroes: &[String],
 ) -> String {
-    build_live_chat_prompt(snapshot, hero_meta, store).to_flat_string()
+    build_live_chat_prompt(snapshot, hero_meta, store, enemy_heroes).to_flat_string()
 }
 
 /// 旧版单字符串入口（保持兼容）。
@@ -589,8 +689,9 @@ pub fn build_postgame_prompt(
     snapshot: &GameSnapshot,
     hero_meta: Option<&HeroMeta>,
     store: &MetaStore,
+    enemy_heroes: &[String],
 ) -> String {
-    build_postgame_chat_prompt(snapshot, hero_meta, store).to_flat_string()
+    build_postgame_chat_prompt(snapshot, hero_meta, store, enemy_heroes).to_flat_string()
 }
 
 #[cfg(test)]
@@ -600,9 +701,14 @@ mod tests {
 
     fn test_store() -> MetaStore {
         MetaStore::load_from_str(
-            r#"{"patch_version":"7.42a","valid_items":["bfury","manta"],
+            r#"{"patch_version":"7.42a","valid_items":["bfury","manta","assault_cuirass","black_king_bar"],
                 "items":{"bfury":{"display_name":"Battle Fury","cost":3900,
-                        "attributes":["+ 50 Damage","+ 7.5 Health Regeneration"]}},
+                        "attributes":["+ 50 Damage","+ 7.5 Health Regeneration"]},
+                        "assault_cuirass":{"display_name":"Assault Cuirass","cost":5100,
+                        "attributes":["+ 30 Armor"]},
+                        "black_king_bar":{"display_name":"Black King Bar","cost":4050,
+                        "attributes":["+ 24 Damage"],
+                        "abilities":[{"type":"active","title":"Avatar","description":"60% magic resistance"}]}},
                 "heroes":{"npc_dota_hero_antimage":{"display_name":"敌法师",
                 "item_progression":{"core":["bfury","manta"]},"playstyle_notes":"先发育",
                 "attributes":{"primary_attr":"agi","strength_base":21,"agility_base":25,
@@ -613,7 +719,15 @@ mod tests {
                               "mana_costs":["225"],"description":"dmg per mana"}],
                 "stats":{"win_rate":0.481,"pub_pick":365333,
                          "benchmarks":{"gold_per_min":608,"hero_damage_per_min":900},
-                         "duration_win_rates":{"early":0.45,"mid":0.52,"late":0.55}}}},
+                         "duration_win_rates":{"early":0.45,"mid":0.52,"late":0.55},
+                         "lane_stats":[{"lane_role":1,"games":800,"win_rate":0.49},
+                                       {"lane_role":2,"games":100,"win_rate":0.44}],
+                         "item_popularity":[{"item":"bfury","stage":"mid","games":145},
+                                            {"item":"manta","stage":"mid","games":94}]}},
+                "npc_dota_hero_axe":{"display_name":"Axe",
+                    "abilities":[
+                      {"name":"axe_counter_helix","display_name":"Counter Helix","damage_type":"Physical","description":"spin damage"},
+                      {"name":"axe_berserkers_call","display_name":"Berserker's Call","damage_type":"Physical","description":"taunt enemies to charge forward and blink nearby"}]}},
                 "matchups":{"antimage>axe":{"games":62,"wins":27,"win_rate":0.435}}}"#,
         )
         .unwrap()
@@ -631,12 +745,13 @@ mod tests {
     #[tokio::test]
     async fn mock_llm_returns_suggestion_with_summary() {
         let store = test_store();
-        let prompt = build_live_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store);
+        let enemies = vec!["npc_dota_hero_axe".to_string()];
+        let prompt = build_live_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store, &enemies);
         assert!(prompt.contains("bfury"), "prompt must carry whitelist: {prompt}");
         let out = MockLlm.complete(&prompt).await.unwrap();
         assert!(out.contains("Mock教练"), "output: {out}");
         // 双消息路径经默认转发同样可用。
-        let chat = build_live_chat_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store);
+        let chat = build_live_chat_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store, &enemies);
         assert!(chat.system.contains("白名单"));
         assert!(chat.user.contains("局势摘要"));
         // 结构化属性/技能/当前装备属性都应注入 user prompt。
@@ -647,6 +762,11 @@ mod tests {
         assert!(chat.user.contains("胜率48.1%"), "user: {}", chat.user);
         assert!(chat.user.contains("较难打的对手"), "user: {}", chat.user);
         assert!(chat.user.contains("axe"), "user: {}", chat.user);
+        // 分路分布 + 常见出装 + 敌方威胁（含克制装备）都应注入。
+        assert!(chat.user.contains("分路分布"), "user: {}", chat.user);
+        assert!(chat.user.contains("常见出装"), "user: {}", chat.user);
+        assert!(chat.user.contains("敌方威胁"), "user: {}", chat.user);
+        assert!(chat.user.contains("Assault Cuirass"), "user: {}", chat.user);
         let out2 = MockLlm.complete_chat(&chat).await.unwrap();
         assert!(out2.contains("Mock教练"));
     }

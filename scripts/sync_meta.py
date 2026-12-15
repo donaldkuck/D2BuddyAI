@@ -119,11 +119,15 @@ def build_hero_abilities(short_name: str, raw_abilities: dict) -> list[dict]:
                 ultimate = float(cds[0]) >= 50.0
             except ValueError:
                 ultimate = False
+        dmg = ab.get("dmg_type") or ""
+        if isinstance(dmg, list):
+            dmg = "/".join(str(x) for x in dmg)
         out.append(
             {
                 "name": key,
                 "display_name": dname,
                 "ultimate": ultimate,
+                "damage_type": str(dmg),
                 "cooldowns": cds,
                 "mana_costs": to_str_list(ab.get("mc")),
                 "description": str(ab.get("desc") or ""),
