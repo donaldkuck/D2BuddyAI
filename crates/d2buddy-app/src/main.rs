@@ -13,7 +13,8 @@
 
 use anyhow::{bail, Context, Result};
 use d2buddy_core::{
-    GameEvent, GameSnapshot, StateMachine, TriggerConfig, STATE_HERO_SELECTION, STATE_POST_GAME,
+    GameEvent, GameSnapshot, PeriodicAdvisor, StateMachine, TriggerConfig, STATE_HERO_SELECTION,
+    STATE_POST_GAME,
 };
 use d2buddy_gsi::GsiPayload;
 use d2buddy_llm::{
@@ -886,6 +887,7 @@ async fn run_voice_bench(args: &Args, config: &AppConfig) -> Result<()> {
 #[cfg(feature = "voice-local")]
 struct GameContext {
     sm: StateMachine,
+    advisor: PeriodicAdvisor,
     latest: Option<GameSnapshot>,
     /// 用户显式指定的模式口径（CLI --game-mode 或配置 game_mode，非 auto 时优先）。
     mode_override: Option<String>,
@@ -918,6 +920,7 @@ impl GameContext {
     fn new(mode_override: Option<String>) -> Self {
         Self {
             sm: StateMachine::new(TriggerConfig::default()),
+            advisor: PeriodicAdvisor::new(),
             latest: None,
             mode_override,
             last_sides: None,
@@ -1005,7 +1008,25 @@ impl GameContext {
         if !snap.all_draft_picks().is_empty() || !snap.draft_bans.is_empty() {
             self.last_sides = Some(self.sides());
         }
-        let event = events.into_iter().next()?;
+        let Some(event) = events.into_iter().next() else {
+            // 无事件帧：周期检查目标窗口与经济节奏，决定是否主动给时机建议。
+            let bench_gpm = hero_meta
+                .and_then(|h| h.stats.as_ref())
+                .and_then(|s| s.benchmarks.gold_per_min);
+            if let Some(desc) = self.advisor.check(&snap, bench_gpm) {
+                println!(
+                    "[gsi->voice] 时机提醒: {desc} | {}",
+                    d2buddy_core::summarize(&snap, hero_meta)
+                );
+                let (_ally, enemy, _banned) = self.sides();
+                let mut prompt = build_live_chat_prompt(&snap, hero_meta, store, &enemy);
+                prompt.user.push_str(&format!(
+                    "\n时机提醒: {desc}。请用一句话告诉玩家现在该干什么（打钱/游走/打目标），结合其英雄、装备与当前局势。"
+                ));
+                return Some(prompt);
+            }
+            return None;
+        };
         println!(
             "[gsi->voice] 事件: {event:?} | {}",
             d2buddy_core::summarize(&snap, hero_meta)

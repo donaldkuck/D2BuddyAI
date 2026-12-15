@@ -36,8 +36,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "data" / "meta_current.json"
 CONSTANTS_BASE = "https://raw.githubusercontent.com/odota/dotaconstants/master/build"
 DEFAULT_CONSTANTS = {
+    # 7.38+ 规则：折磨者首刷 15:00；赏金符 0:00 起每 4 分钟；智慧之龛 7:00 起每 7 分钟
+    # （wisdom_rune_interval_sec 为旧键名兼容，语义为智慧之龛间隔）。
     "tormentor_spawn_sec": 900,
-    "bounty_rune_interval_sec": 180,
+    "bounty_rune_interval_sec": 240,
     "wisdom_rune_interval_sec": 420,
 }
 # 包内已有、但手工策展里没有官方字段的英雄也保留这些 overlay 字段（缺省补空）。

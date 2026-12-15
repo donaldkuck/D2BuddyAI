@@ -384,6 +384,107 @@ pub fn summarize(snapshot: &GameSnapshot, hero_meta: Option<&HeroMeta>) -> Strin
     text
 }
 
+/// 目标刷新倒计时（秒）。规则按 7.42 现行版本：
+/// 功能神符 6:00 起每 2 分钟；赏金符 0:00 起每 4 分钟；
+/// 智慧之龛 7:00 起每 7 分钟；折磨者首刷 15:00（之后为阵亡后 10 分钟，GSI 无信息不推算）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectiveTimers {
+    pub powerup_sec: i64,
+    pub bounty_sec: i64,
+    pub wisdom_sec: i64,
+    pub tormentor_first_sec: Option<i64>,
+}
+
+fn next_spawn(clock: i64, first: i64, interval: i64) -> i64 {
+    if clock < first {
+        first
+    } else {
+        first + ((clock - first) / interval + 1) * interval
+    }
+}
+
+pub fn objective_countdowns(clock: i64) -> ObjectiveTimers {
+    ObjectiveTimers {
+        powerup_sec: next_spawn(clock, 360, 120) - clock,
+        bounty_sec: next_spawn(clock, 0, 240) - clock,
+        wisdom_sec: next_spawn(clock, 420, 420) - clock,
+        tormentor_first_sec: if clock <= 900 { Some(900 - clock) } else { None },
+    }
+}
+
+/// 周期性时机顾问：没事件时按目标窗口与经济节奏主动给出「该干嘛」的提醒。
+/// 冷却按游戏时钟（至少间隔 120 秒），避免与事件提醒叠加刷屏。
+#[derive(Debug, Clone, Default)]
+pub struct PeriodicAdvisor {
+    last_alert_clock: Option<i64>,
+}
+
+impl PeriodicAdvisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark(&mut self, clock: i64, desc: String) -> Option<String> {
+        self.last_alert_clock = Some(clock);
+        Some(desc)
+    }
+
+    /// 检查当前快照是否到了该提醒的时机，返回提醒描述（给 prompt 当事件说明）。
+    pub fn check(&mut self, snap: &GameSnapshot, bench_gold_per_min: Option<f64>) -> Option<String> {
+        let clock = snap.clock_time?;
+        if snap.game_state.as_deref() != Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS") {
+            return None;
+        }
+        if let Some(last) = self.last_alert_clock {
+            if clock - last < 120 {
+                return None;
+            }
+        }
+        let timers = objective_countdowns(clock);
+        if let Some(t) = timers.tormentor_first_sec {
+            if t <= 30 {
+                return self.mark(
+                    clock,
+                    "折磨者首刷临近（15:00），看看要不要提前集结决定打还是放".into(),
+                );
+            }
+        }
+        if timers.wisdom_sec <= 20 {
+            return self.mark(
+                clock,
+                "智慧之龛即将激活，提醒附近队友一起吃经验".into(),
+            );
+        }
+        // 每 5 分钟检查经济节奏：明显落后建议先刷，明显领先且有等级建议主动找节奏。
+        if clock >= 300 && clock % 300 <= 15 {
+            if let (Some(gpm), Some(bench)) = (snap.gpm, bench_gold_per_min) {
+                if bench > 0.0 {
+                    let ratio = gpm as f64 / bench;
+                    if ratio < 0.75 {
+                        return self.mark(
+                            clock,
+                            format!(
+                                "当前GPM{gpm}只有同段位中位{bench:.0}的{:.0}%，先专心刷钱补发育，别急着游走送节奏",
+                                ratio * 100.0
+                            ),
+                        );
+                    }
+                    if ratio > 1.25 && snap.hero_level.unwrap_or(0) >= 6 {
+                        return self.mark(
+                            clock,
+                            format!(
+                                "当前GPM{gpm}领先同段位中位{bench:.0}的{:.0}%，可以主动找节奏游走/推进",
+                                ratio * 100.0
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// 判断某件装备是否为该英雄在 meta 中的核心出装（用于决定是否值得语音提醒）。
 pub fn is_core_item(hero_meta: Option<&HeroMeta>, item: &str) -> bool {
     hero_meta
@@ -495,6 +596,48 @@ mod tests {
         let text = summarize(&s, None);
         assert!(text.contains("队伍2[antimage]"), "{text}");
         assert!(text.contains("禁用[medusa]"), "{text}");
+    }
+
+    #[test]
+    fn objective_countdowns_follow_current_timings() {
+        // 0:00 时：赏金下一次在 4:00，功能神符 6:00，智慧之龛 7:00，折磨者 15:00。
+        let t0 = objective_countdowns(0);
+        assert_eq!(t0.bounty_sec, 240);
+        assert_eq!(t0.powerup_sec, 360);
+        assert_eq!(t0.wisdom_sec, 420);
+        assert_eq!(t0.tormentor_first_sec, Some(900));
+        // 6:00 整：功能神符刚刷新，下一次在 8:00。
+        assert_eq!(objective_countdowns(360).powerup_sec, 120);
+        // 15:00 后不再推算折磨者（依赖阵亡时间，GSI 无信息）。
+        assert_eq!(objective_countdowns(901).tormentor_first_sec, None);
+    }
+
+    #[test]
+    fn periodic_advisor_triggers_and_cools_down() {
+        let mut advisor = PeriodicAdvisor::new();
+        // base() 的时钟是 720、状态 IN_PROGRESS、无 GPM 字段冲突：改 GPM 模拟落后。
+        let mut behind = base(6, true, &[]);
+        behind.gpm = Some(400);
+        behind.clock_time = Some(885); // 折磨者首刷前 15 秒窗口内
+        let msg = advisor.check(&behind, Some(608.0)).unwrap();
+        assert!(msg.contains("折磨者"), "{msg}");
+        // 冷却内（<120s 游戏时钟）同类检查不再触发。
+        let mut soon = behind.clone();
+        soon.clock_time = Some(960);
+        assert!(advisor.check(&soon, Some(608.0)).is_none());
+        // 5 分钟检查点经济落后（绕开折磨者/智慧窗口选 1200 = 20:00，智慧下次 1260 在 60 秒外）。
+        let mut adv2 = PeriodicAdvisor::new();
+        let mut behind2 = base(8, true, &[]);
+        behind2.gpm = Some(400);
+        behind2.clock_time = Some(1200);
+        let msg2 = adv2.check(&behind2, Some(608.0)).unwrap();
+        assert!(msg2.contains("刷钱"), "{msg2}");
+        // 经济正常时不打扰。
+        let mut adv3 = PeriodicAdvisor::new();
+        let mut normal = base(8, true, &[]);
+        normal.gpm = Some(600);
+        normal.clock_time = Some(1200);
+        assert!(adv3.check(&normal, Some(608.0)).is_none());
     }
 
     #[test]

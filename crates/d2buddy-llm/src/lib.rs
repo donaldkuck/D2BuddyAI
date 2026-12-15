@@ -428,6 +428,15 @@ pub fn build_live_chat_prompt(
             if let Some(gpm) = stats.benchmarks.gold_per_min {
                 parts.push(format!("同段位金钱/分中位{:.0}", gpm));
             }
+            if let (Some(cur), Some(bench)) = (snapshot.gpm, stats.benchmarks.gold_per_min) {
+                if bench > 0.0 {
+                    parts.push(format!(
+                        "当前GPM{}为中位{:.0}%",
+                        cur,
+                        cur as f64 / bench * 100.0
+                    ));
+                }
+            }
             if let Some(dpm) = stats.benchmarks.hero_damage_per_min {
                 parts.push(format!("英雄伤害/分中位{:.0}", dpm));
             }
@@ -560,6 +569,19 @@ pub fn build_live_chat_prompt(
                 lines.join("\n")
             ));
         }
+    }
+    // 目标计时（当前版本刷新规则）：帮助模型判断该刷该游走还是该占点。
+    if let Some(clock) = snapshot.clock_time {
+        let t = d2buddy_core::objective_countdowns(clock);
+        let mut parts = vec![
+            format!("功能神符{}秒后", t.powerup_sec),
+            format!("赏金{}秒后", t.bounty_sec),
+            format!("智慧神龛{}秒后", t.wisdom_sec),
+        ];
+        if let Some(tor) = t.tormentor_first_sec {
+            parts.push(format!("折磨者首刷{}秒后", tor));
+        }
+        user.push_str(&format!("\n目标计时: {}", parts.join(" ")));
     }
     // 当前已出装备的属性行（内部名保留以便模型对应中文俗称）。
     let item_lines: Vec<String> = snapshot
@@ -767,6 +789,8 @@ mod tests {
         assert!(chat.user.contains("常见出装"), "user: {}", chat.user);
         assert!(chat.user.contains("敌方威胁"), "user: {}", chat.user);
         assert!(chat.user.contains("Assault Cuirass"), "user: {}", chat.user);
+        assert!(chat.user.contains("目标计时"), "user: {}", chat.user);
+        assert!(chat.user.contains("智慧神龛"), "user: {}", chat.user);
         let out2 = MockLlm.complete_chat(&chat).await.unwrap();
         assert!(out2.contains("Mock教练"));
     }

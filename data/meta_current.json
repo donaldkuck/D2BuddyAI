@@ -3,7 +3,7 @@
   "updated_at": "2026-12-15T03:23:57Z",
   "global_constants": {
     "tormentor_spawn_sec": 900,
-    "bounty_rune_interval_sec": 180,
+    "bounty_rune_interval_sec": 240,
     "wisdom_rune_interval_sec": 420
   },
   "valid_items": [
