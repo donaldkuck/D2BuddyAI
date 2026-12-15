@@ -5,6 +5,10 @@
 # GSI 本地监听端口（对应 gamestate_integration_d2buddy.cfg 里的 uri 端口）
 gsi_port = 3000
 
+# 游戏模式口径："auto"（用 GSI 推送模式，未推送时按排位）| "turbo" | "ranked" | "allpick"
+# Turbo 胜率与常规局不同：开启后 BP 推荐与局内统计改用 Turbo 专属胜率。
+game_mode = "auto"
+
 # 最新版本知识库文件路径（相对路径以启动时的工作目录为基准）
 meta_path = "data/meta_current.json"
 

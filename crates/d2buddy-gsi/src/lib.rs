@@ -34,6 +34,9 @@ pub struct Provider {
 pub struct GsiMap {
     #[serde(default)]
     pub name: Option<String>,
+    /// 游戏模式原始值（部分版本推送，可能是数字 23/22/1 或字符串；缺失时上层用配置兜底）。
+    #[serde(default)]
+    pub game_mode: Option<serde_json::Value>,
     #[serde(default)]
     pub matchid: Option<String>,
     /// 如 `DOTA_GAMERULES_STATE_GAME_IN_PROGRESS` / `..._POST_GAME` / `..._HERO_SELECTION`
@@ -81,6 +84,32 @@ pub struct GsiPlayer {
     /// 用宽容类型避免类型不匹配导致整帧解析失败，上层再归一化。
     #[serde(default)]
     pub team: Option<serde_json::Value>,
+}
+
+/// 把 GSI 的 game_mode 值归一化为 "turbo" / "allpick" / "ranked"（无法识别时 None）。
+/// 数字枚举：23=Turbo, 22=Ranked All Pick, 2=Captain's Mode, 1=All Pick。
+pub fn normalize_game_mode(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(23) => Some("turbo".into()),
+            Some(1) => Some("allpick".into()),
+            Some(22) | Some(2) => Some("ranked".into()),
+            _ => None,
+        },
+        serde_json::Value::String(s) => {
+            let low = s.trim().to_ascii_lowercase();
+            if low.contains("turbo") {
+                Some("turbo".into())
+            } else if low.contains("all") && low.contains("pick") {
+                Some("allpick".into())
+            } else if low.contains("rank") || low.contains("captain") || low == "cm" {
+                Some("ranked".into())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// 把 GSI 的 team 值归一化为 "radiant" / "dire"（无法识别时 None）。

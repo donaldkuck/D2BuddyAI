@@ -406,8 +406,14 @@ pub fn build_live_chat_prompt(
     if let Some(meta) = hero_meta {
         if let Some(stats) = &meta.stats {
             let mut parts: Vec<String> = Vec::new();
-            if let Some(wr) = stats.win_rate {
-                parts.push(format!("胜率{:.1}%", wr * 100.0));
+            // Turbo 局用 Turbo 专属胜率口径（与常规局差异常可达数个百分点）。
+            let (wr_opt, wr_label) = if snapshot.game_mode.as_deref() == Some("turbo") {
+                (stats.turbo_win_rate.or(stats.win_rate), "Turbo胜率")
+            } else {
+                (stats.win_rate, "胜率")
+            };
+            if let Some(wr) = wr_opt {
+                parts.push(format!("{wr_label}{:.1}%", wr * 100.0));
             }
             if stats.pub_pick > 0 {
                 parts.push(format!("出场{}场", stats.pub_pick));
@@ -497,12 +503,21 @@ pub fn build_bp_chat_prompt(
     ally: &[String],
     enemy: &[String],
     banned: &[String],
+    mode: &str,
     question: Option<&str>,
 ) -> ChatPrompt {
     let summary = d2buddy_core::summarize(snapshot, None);
+    let mode_note = match mode {
+        "turbo" => {
+            "当前模式: 快速模式(Turbo)。胜率采用 Turbo 专属数据；对抗/组合为常规局口径，仅作弱参考。允许镜像选人。"
+        }
+        "allpick" => "当前模式: 全选(All Pick)。双方可以选相同英雄，镜像选人合法。",
+        _ => "当前模式: 排位/队长模式。双方不能选相同英雄。",
+    };
     let system = format!(
         "{SYSTEM_RULES}\n\
          当前补丁版本: {}\n\
+         {mode_note}\n\
          你现在协助玩家在选人阶段挑英雄。只能从下方候选名单中推荐英雄，\
          理由必须引用名单里给出的胜率/对抗/组合数据，不要编造未给出的数字，\
          不要推荐已被 pick 或 ban 的英雄。",
@@ -525,7 +540,7 @@ pub fn build_bp_chat_prompt(
         short(enemy),
         short(banned)
     );
-    let candidates = store.recommend_heroes(ally, enemy, banned);
+    let candidates = store.recommend_heroes(ally, enemy, banned, Some(mode));
     if candidates.is_empty() {
         user.push_str("\n候选名单: 无（阵容已满或数据不足）");
     } else {
@@ -656,6 +671,7 @@ mod tests {
             &["npc_dota_hero_antimage".into()],
             &["npc_dota_hero_axe".into()],
             &["npc_dota_hero_medusa".into()],
+            "ranked",
             Some("我玩什么好"),
         );
         assert!(prompt.user.contains("Crystal Maiden"), "user: {}", prompt.user);

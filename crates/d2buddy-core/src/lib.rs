@@ -9,7 +9,7 @@
 //! 待办（后续里程碑）：神符/肉山窗口提醒需要用 `meta` 的 `global_constants`
 //! 做时钟窗口判断；BP 结构化解析依赖 Sprint 0 的真实 GSI 草稿样本。
 
-use d2buddy_gsi::{draft_fingerprint, normalize_team, parse_draft, GsiPayload};
+use d2buddy_gsi::{draft_fingerprint, normalize_game_mode, normalize_team, parse_draft, GsiPayload};
 use d2buddy_meta::HeroMeta;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -38,6 +38,8 @@ pub struct GameSnapshot {
     pub draft_fingerprint: Option<String>,
     /// 归一化后的己方队伍："radiant" / "dire"（无法识别为 None）。
     pub player_team: Option<String>,
+    /// 归一化后的游戏模式："turbo" / "allpick" / "ranked"（GSI 未推送时为 None，由上层配置兜底）。
+    pub game_mode: Option<String>,
     /// 草稿结构化结果（team2=Radiant, team3=Dire；未标注队伍归入 team2）。
     pub draft_team2_picks: Vec<String>,
     pub draft_team3_picks: Vec<String>,
@@ -74,6 +76,11 @@ impl From<&GsiPayload> for GameSnapshot {
             player_team: player
                 .and_then(|pl| pl.team.as_ref())
                 .and_then(normalize_team),
+            game_mode: p
+                .map
+                .as_ref()
+                .and_then(|m| m.game_mode.as_ref())
+                .and_then(normalize_game_mode),
             draft_team2_picks: p
                 .draft
                 .as_ref()

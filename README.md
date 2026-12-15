@@ -89,6 +89,11 @@ timeout_secs = 60
   212 组同队组合≥20 场，原始响应缓存在 `scripts/.cache_stats/` 可续跑）。
   Prompt 已注入总体胜率、时长胜率、金钱/伤害中位和数据上最难打的对手。
   注意 matchups/synergies 来自解析比赛子集，样本数十场量级、仅供方向参考。
+- 游戏模式口径已拆分：Turbo 用 heroStats 的 Turbo 专属胜率（与常规局可差 ±6 个百分点，
+  如钢背兽 Turbo 56.5% vs 常规 50.0%），BP 打分与局内统计展示同步切换；
+  Turbo 对抗/组合矩阵无可靠样本（解析库 Turbo 为 0 场），沿用常规矩阵并降权为弱参考。
+  全选/Turbo 允许镜像选人（不排除敌方已选），排位/队长模式互斥。模式来源优先级：
+  `--game-mode` / 配置 `game_mode` > GSI 推送值 > 默认排位。
 
 ## 本地离线语音 POC（feature `voice-local`，2026-12-11 实测）
 

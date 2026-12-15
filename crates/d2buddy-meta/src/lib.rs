@@ -57,6 +57,12 @@ pub struct HeroStats {
     pub pro_win_rate: Option<f64>,
     #[serde(default)]
     pub pro_pick: u64,
+    /// 快速模式(Turbo)专属胜率（heroStats 的 turbo_wins/turbo_picks），
+    /// 与常规局胜率可 differ 显著（节奏压缩改变英雄强度排序）。
+    #[serde(default)]
+    pub turbo_win_rate: Option<f64>,
+    #[serde(default)]
+    pub turbo_pick: u64,
     /// 分段胜率：索引 0 对应段位 1，pick 为 0 的段位记 0.0。
     #[serde(default)]
     pub bracket_win_rates: Vec<f64>,
@@ -339,21 +345,28 @@ impl MetaStore {
         rows
     }
 
-    /// BP 候选推荐：对未被 pick/ban 的英雄按「总体胜率 + 对敌方阵容对抗均值 +
+    /// BP 候选推荐：对未被 pick/ban 的英雄按「模式胜率 + 对敌方阵容对抗均值 +
     /// 与己方阵容组合均值 + 位置缺口补位」综合打分，返回前 8 名及理由。
     /// 分数仅用于排序（非概率），理由里引用的是真实样本数据。
+    /// 模式差异（mode: "turbo" | "allpick" | "ranked"/None）：
+    /// - turbo：基础胜率用 Turbo 专属胜率；对抗/组合矩阵无 Turbo 样本（解析库为 0 场），
+    ///   沿用常规局矩阵但权重减半仅作弱参考；与全选同理允许镜像选人。
+    /// - allpick：允许镜像选人（不排除敌方已选）。
+    /// - ranked/默认：双方不能同选，敌方已选一并排除。
     pub fn recommend_heroes(
         &self,
         ally: &[String],
         enemy: &[String],
         banned: &[String],
+        mode: Option<&str>,
     ) -> Vec<BpCandidate> {
-        let unavailable: std::collections::HashSet<&str> = ally
-            .iter()
-            .chain(enemy.iter())
-            .chain(banned.iter())
-            .map(|s| s.as_str())
-            .collect();
+        let is_turbo = mode == Some("turbo");
+        let mirror_allowed = matches!(mode, Some("turbo") | Some("allpick"));
+        let mut unavailable: std::collections::HashSet<&str> =
+            ally.iter().chain(banned.iter()).map(|s| s.as_str()).collect();
+        if !mirror_allowed {
+            unavailable.extend(enemy.iter().map(|s| s.as_str()));
+        }
         let ally_roles: std::collections::HashSet<&str> = ally
             .iter()
             .filter_map(|n| self.hero(n))
@@ -370,10 +383,18 @@ impl MetaStore {
             let mut score = 0.0f64;
             let mut reasons: Vec<String> = Vec::new();
             if let Some(stats) = &hero.stats {
-                if let Some(wr) = stats.win_rate {
+                let (wr, wr_label) = if is_turbo {
+                    (
+                        stats.turbo_win_rate.or(stats.win_rate),
+                        "Turbo胜率",
+                    )
+                } else {
+                    (stats.win_rate, "总体胜率")
+                };
+                if let Some(wr) = wr {
                     score += (wr - 0.5) * 40.0;
                     if wr >= 0.53 {
-                        reasons.push(format!("总体胜率{:.1}%", wr * 100.0));
+                        reasons.push(format!("{wr_label}{:.1}%", wr * 100.0));
                     }
                 }
             }
@@ -393,7 +414,9 @@ impl MetaStore {
                 }
             }
             if m_count > 0 {
-                score += (m_sum / m_count as f64) * 60.0;
+                // Turbo 下对抗矩阵是常规局口径，权重减半只作弱参考。
+                let weight = if is_turbo { 30.0 } else { 60.0 };
+                score += (m_sum / m_count as f64) * weight;
             }
             if let Some((e, m)) = best_matchup {
                 if m.win_rate >= 0.53 {
@@ -593,6 +616,7 @@ mod tests {
             &["npc_dota_hero_antimage".into()],
             &["npc_dota_hero_axe".into()],
             &["npc_dota_hero_medusa".into()],
+            None,
         );
         let names: Vec<&str> = cands.iter().map(|c| c.hero.as_str()).collect();
         assert!(!names.contains(&"npc_dota_hero_medusa"), "banned excluded: {names:?}");
@@ -600,6 +624,31 @@ mod tests {
         assert_eq!(cands[0].hero, "npc_dota_hero_crystal_maiden", "cands={cands:?}");
         assert!(cands[0].reasons.iter().any(|r| r.contains("支持位")));
         assert!(cands[0].reasons.iter().any(|r| r.contains("同队胜率")), "{:?}", cands[0].reasons);
+    }
+
+    #[test]
+    fn recommend_heroes_turbo_mode_uses_turbo_winrate_and_mirror() {
+        let store = MetaStore::load_from_str(
+            r#"{"patch_version":"7.42a","valid_items":[],
+                "heroes":{
+                  "npc_dota_hero_axe":{"stats":{"win_rate":0.48,"turbo_win_rate":0.60,"turbo_pick":9000,"pub_pick":1000}},
+                  "npc_dota_hero_medusa":{"stats":{"win_rate":0.55,"turbo_win_rate":0.50,"pub_pick":1000}}
+                }}"#,
+        )
+        .unwrap();
+        // 常规模式：medusa 胜率更高排第一（无其他分量时）。
+        let ranked = store.recommend_heroes(&[], &[], &[], None);
+        assert_eq!(ranked[0].hero, "npc_dota_hero_medusa");
+        // Turbo 模式：axe 的 Turbo 胜率更高，排第一且理由标注 Turbo 胜率。
+        let turbo = store.recommend_heroes(&[], &[], &[], Some("turbo"));
+        assert_eq!(turbo[0].hero, "npc_dota_hero_axe");
+        assert!(turbo[0].reasons.iter().any(|r| r.contains("Turbo胜率")), "{:?}", turbo[0].reasons);
+        // 镜像规则：敌方已选 axe 时，排位模式排除、全选模式保留为候选。
+        let enemy = vec!["npc_dota_hero_axe".to_string()];
+        let ranked2 = store.recommend_heroes(&[], &enemy, &[], Some("ranked"));
+        assert!(!ranked2.iter().any(|c| c.hero == "npc_dota_hero_axe"));
+        let ap = store.recommend_heroes(&[], &enemy, &[], Some("allpick"));
+        assert!(ap.iter().any(|c| c.hero == "npc_dota_hero_axe"));
     }
 
     #[test]

@@ -178,6 +178,12 @@ def main() -> int:
             win = int(hs.get(f"{b}_win") or 0)
             brackets.append(round(win / pick, 4) if pick else 0.0)
         stats["bracket_win_rates"] = brackets
+        # 快速模式专属胜率（Turbo 节奏完全不同，不能用常规局胜率代替）。
+        turbo_pick = int(hs.get("turbo_picks") or 0)
+        stats["turbo_pick"] = turbo_pick
+        stats["turbo_win_rate"] = (
+            round(int(hs.get("turbo_wins") or 0) / turbo_pick, 4) if turbo_pick else None
+        )
 
         # benchmarks（同段位中位水平）
         try:

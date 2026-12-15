@@ -83,6 +83,9 @@ impl Default for LlmConfig {
 struct AppConfig {
     #[serde(default = "default_gsi_port")]
     gsi_port: u16,
+    /// 游戏模式口径："auto"（用 GSI 推送，未推送按排位）| "turbo" | "ranked" | "allpick"。
+    #[serde(default)]
+    game_mode: Option<String>,
     #[serde(default = "default_meta_path")]
     meta_path: String,
     #[serde(default)]
@@ -105,6 +108,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             gsi_port: default_gsi_port(),
+            game_mode: None,
             meta_path: default_meta_path(),
             llm: LlmConfig::default(),
             voice: d2buddy_voice::VoiceConfig::default(),
@@ -130,6 +134,7 @@ struct Args {
     voice_listen: bool,
     voice_kws_test: Option<PathBuf>,
     wake_word: Option<String>,
+    game_mode: Option<String>,
     with_gsi: bool,
     voice_mic_seconds: Option<u64>,
     voice_mic_loop: Option<usize>,
@@ -178,6 +183,9 @@ fn parse_args() -> Result<Args> {
             }
             "--wake-word" => {
                 args.wake_word = Some(it.next().context("--wake-word needs a phrase (e.g. \"hey buddy\")")?);
+            }
+            "--game-mode" => {
+                args.game_mode = Some(it.next().context("--game-mode needs turbo|ranked|allpick|auto")?);
             }
             "--with-gsi" => args.with_gsi = true,
             "--voice-bench" => args.voice_bench = true,
@@ -875,6 +883,8 @@ async fn run_voice_bench(args: &Args, config: &AppConfig) -> Result<()> {
 struct GameContext {
     sm: StateMachine,
     latest: Option<GameSnapshot>,
+    /// 用户显式指定的模式口径（CLI --game-mode 或配置 game_mode，非 auto 时优先）。
+    mode_override: Option<String>,
 }
 
 #[cfg(feature = "voice-local")]
@@ -899,8 +909,23 @@ fn describe_game_event(event: &GameEvent, snap: &GameSnapshot) -> String {
 
 #[cfg(feature = "voice-local")]
 impl GameContext {
-    fn new() -> Self {
-        Self { sm: StateMachine::new(TriggerConfig::default()), latest: None }
+    fn new(mode_override: Option<String>) -> Self {
+        Self {
+            sm: StateMachine::new(TriggerConfig::default()),
+            latest: None,
+            mode_override,
+        }
+    }
+
+    /// 生效模式：显式覆盖 > GSI 推送值 > 默认排位。
+    fn effective_mode(&self) -> String {
+        if let Some(m) = &self.mode_override {
+            return m.clone();
+        }
+        if let Some(m) = self.latest.as_ref().and_then(|s| s.game_mode.clone()) {
+            return m;
+        }
+        "ranked".to_string()
     }
 
     /// 当前是否处于 BP/选人阶段（有草稿阵容或游戏状态为选择阶段）。
@@ -947,7 +972,7 @@ impl GameContext {
     fn bp_prompt(&self, store: &MetaStore, question: Option<&str>) -> ChatPrompt {
         let (ally, enemy, banned) = self.sides();
         let snap = self.latest.as_ref().expect("bp prompt requires latest snapshot");
-        build_bp_chat_prompt(snap, store, &ally, &enemy, &banned, question)
+        build_bp_chat_prompt(snap, store, &ally, &enemy, &banned, &self.effective_mode(), question)
     }
 
     fn summary(&self, store: &MetaStore) -> Option<String> {
@@ -1001,6 +1026,7 @@ async fn run_voice_listen(
     config: &AppConfig,
     sink: d2buddy_voice::local::PlaybackSink,
     wake_word: String,
+    mode_override: Option<String>,
     mut gsi_rx: Option<tokio::sync::mpsc::Receiver<GsiPayload>>,
 ) -> Result<()> {
     use d2buddy_voice::local::VadEvent;
@@ -1112,7 +1138,7 @@ async fn run_voice_listen(
     let mut pending_text: Option<String> = None;
     let mut pending_alert: Option<ChatPrompt> = None;
     let mut wake_until: Option<Instant> = None;
-    let mut game_ctx = GameContext::new();
+    let mut game_ctx = GameContext::new(mode_override);
     if gsi_rx.is_some() {
         println!("[gsi->voice] 已接入对局事件：关键节点将主动语音提醒，提问会带当前局势");
     }
@@ -1447,8 +1473,28 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                 });
             }
             let wake_word = resolve_wake_word(config, args.wake_word.as_deref());
-            return run_voice_listen(&pipeline, llm.as_ref(), store, config, sink, wake_word, gsi_rx)
-                .await;
+            // 模式口径解析：CLI --game-mode > 配置 game_mode（auto/空视为自动）。
+            let mode_override = args
+                .game_mode
+                .clone()
+                .filter(|s| !s.trim().is_empty() && s.trim() != "auto")
+                .or_else(|| {
+                    config
+                        .game_mode
+                        .clone()
+                        .filter(|s| !s.trim().is_empty() && s.trim() != "auto")
+                });
+            return run_voice_listen(
+                &pipeline,
+                llm.as_ref(),
+                store,
+                config,
+                sink,
+                wake_word,
+                mode_override,
+                gsi_rx,
+            )
+            .await;
         }
 
         if args.voice_mic {
