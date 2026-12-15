@@ -172,7 +172,7 @@ Piper 接入的关键坑（已解决）：sherpa-onnx v2 移除了内置 espeak 
 未完成（按设计文档排期）：
 
 - Phase 2：全双工云端语音引擎选型（豆包/OpenAI Realtime/Gemini Live）与本地离线的取舍、唤醒词误报率调优、AEC 延迟估计/双讲调优、说完即答的端点检测调优、托盘/GUI。（GSI cfg 自动探测已升级为 Steam 库解析：`libraryfolders.vdf` + `appmanifest_570.acf` 精确安装目录，支持自定义 Steam 库与 `STEAM_PATH` 覆盖；三平台 CI 已配 `.github/workflows/ci.yml`，待推送远端后验证。）
-- Phase 3：小地图/敌方装备视觉识别。
+- Phase 3：小地图粗粒度感知已接入提问链路（见上文截图感知）；敌方装备图标识别与兵线深度估计待真实截图校准。
 - 神符/肉山窗口提醒：meta 常量已就位，时钟窗口触发待实现。
 
 ## 未决事项（Sprint 0，需先定再实现对应模块）

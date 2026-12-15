@@ -138,6 +138,7 @@ struct Args {
     voice_mic: bool,
     voice_listen: bool,
     voice_kws_test: Option<PathBuf>,
+    vision_test: bool,
     wake_word: Option<String>,
     game_mode: Option<String>,
     with_gsi: bool,
@@ -186,6 +187,7 @@ fn parse_args() -> Result<Args> {
             "--voice-kws-test" => {
                 args.voice_kws_test = Some(PathBuf::from(it.next().context("--voice-kws-test needs a wav path")?));
             }
+            "--vision-test" => args.vision_test = true,
             "--wake-word" => {
                 args.wake_word = Some(it.next().context("--wake-word needs a phrase (e.g. \"hey buddy\")")?);
             }
@@ -220,7 +222,7 @@ fn parse_args() -> Result<Args> {
             }
             "--play" => args.play = true,
             "-h" | "--help" => {
-                println!("D2Buddy AI (Phase 1)\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nLOCAL VOICE POC (build with --features voice-local):\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n");
+                println!("D2Buddy AI (Phase 1)\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nLOCAL VOICE POC (build with --features voice-local):\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  --vision-test                                             capture game window minimap now (build --features voice-vision)\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n");
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}"),
@@ -1203,7 +1205,18 @@ async fn run_voice_listen(
                     break if game_ctx.is_draft_phase() {
                         game_ctx.bp_prompt(store, Some(&t))
                     } else {
-                        build_question_prompt(&t, game_ctx.summary(store).as_deref(), store)
+                        // 玩家提问时主动截图取小地图信息（仅本地分析转文本，失败自动降级）。
+                        let base_summary = game_ctx.summary(store);
+                        let vision_text = d2buddy_vision::capture_and_analyze(&config.vision);
+                        if let Some(v) = &vision_text {
+                            println!("[vision] 截图感知: {v}");
+                        }
+                        let merged = match (base_summary, vision_text) {
+                            (Some(s), Some(v)) => Some(format!("{s}\n截图感知: {v}")),
+                            (None, Some(v)) => Some(format!("截图感知: {v}")),
+                            (s, None) => s,
+                        };
+                        build_question_prompt(&t, merged.as_deref(), store)
                     };
                 }
                 tokio::select! {
@@ -1476,6 +1489,18 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
             return Ok(());
         }
 
+        if args.vision_test {
+            let mut vc = config.vision.clone();
+            vc.enabled = true;
+            vc.capture_on_question = true;
+            match d2buddy_vision::capture_minimap_summary(&vc) {
+                Ok(Some(s)) => println!("[vision-test] {s}"),
+                Ok(None) => println!("[vision-test] 已截图但 ROI 内无分析结果（检查 minimap_roi 配置）"),
+                Err(e) => println!("[vision-test] 失败: {e}"),
+            }
+            return Ok(());
+        }
+
         if let Some(wav) = &args.voice_chat_wav {
             let tr = pipeline.transcribe_file(wav)?;
             println!("[voice] 转写: {}", tr.text);
@@ -1705,7 +1730,7 @@ async fn main() -> Result<()> {
         println!("[meta] winrate bracket preference set to {b}");
     }
 
-    if args.voice_tts_text.is_some() || args.voice_asr_wav.is_some() || args.voice_kws_test.is_some() || args.voice_chat_wav.is_some() || args.voice_mic || args.voice_listen || args.voice_bench {
+    if args.voice_tts_text.is_some() || args.voice_asr_wav.is_some() || args.voice_kws_test.is_some() || args.vision_test || args.voice_chat_wav.is_some() || args.voice_mic || args.voice_listen || args.voice_bench {
         return run_voice_mode(&args, &config, &store).await;
     }
 

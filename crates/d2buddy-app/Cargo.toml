@@ -12,6 +12,8 @@ path = "src/main.rs"
 [features]
 # --features voice-local 时才编译本地离线语音 POC（拉起 sherpa-onnx + cpal）
 voice-local = ["d2buddy-voice/local"]
+# 截图感知：提问时抓游戏窗口小地图区域做本地 CV（需系统屏幕录制权限）
+voice-vision = ["d2buddy-vision/capture"]
 
 [dependencies]
 anyhow.workspace = true
