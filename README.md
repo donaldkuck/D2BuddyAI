@@ -87,8 +87,8 @@ timeout_secs = 60
 ## 本地离线语音 POC（feature `voice-local`，2026-12-11 实测）
 
 全部本地推理，不调云端语音接口。模型用 `bash scripts/download_local_models.sh`
-拉到 `models/`（约 750 MB，已 gitignore）：SenseVoice int8（242 MB）、
-Kokoro int8（211 MB）、MeloTTS（196 MB）、Piper 中文（79 MB）、中英 KWS 模型（36+19 MB）、Silero VAD（0.6 MB）、
+拉到 `models/`（约 950 MB，已 gitignore）：SenseVoice int8（242 MB）、
+Kokoro float（419 MB，默认；int8 版实测慢 3.5 倍已弃用）、MeloTTS（196 MB）、Piper 中文（79 MB）、中英 KWS 模型（36+19 MB）、Silero VAD（0.6 MB）、
 sherpa-onnx 静态库归档（22 MB，构建时需要，见下）。
 Piper 后端运行时还需系统 `espeak-ng` 做中文音素化（macOS：`brew install espeak-ng`）。
 
@@ -117,7 +117,7 @@ cargo build --release -p d2buddy-app --features voice-local
 | LLM（DeepSeek 流式） | 首 token 0.4~1.1 秒，短回答约 34 token / 112 token·秒⁻¹ |
 | TTS 语速标定（`--voice-bench`，6 句教练话术回转字错误率 CER） | Piper：1.0→0.250 / 0.9→0.228 / **0.8→0.215**（4.38 字/s，RTF 0.04）/ 0.7→0.244。Kokoro：1.0→0.072~0.096（3.97 字/s）/ 1.1→0.103（4.27 字/s）/ 1.2→0.134（4.64 字/s）/ 1.3→0.099（5.33 字/s），放慢到 0.9/0.8 反升。Melo：各语速 0.19~0.37 且两次运行波动大（VITS 随机噪声导致咬字不稳定，真人试听亦反馈“合成语音不清楚”），不再作默认 |
 | 定版默认 | 默认 **Kokoro@1.15**（2026-12-13 真人反馈“声音清楚了、语速可再快一点”后按标定上调：约 4.4 字/s 的自然对话语速，错误率与 1.1/1.3 同档）。语速已写死，用户无需调 |
-| 流式播放（已实现） | `StreamingPlayer` 独立播放线程：小句合成完即入队边播边合成下一句，`--playback-sink null` 可无声测时序；队列带 generation 打断机制（`interrupt()` 清空+作废在途块，状态机有单测）、欠载统计与预缓冲（Kokoro 流式加 2 秒预缓冲）。小句切分上限 12 字（无标点长句强制切、标点优先），提问 prompt 要求第一句不超过 12 字先给结论，压低首音延迟；破折号等装饰标点在合成前换成逗号（ Kokoro 词典 OOV）。**声道填充修复（真人试听确认）**：回调必须按帧把单声道样本复制到每个声道（`fill_channels`），逐槽位顺序填充会把信号拆成两路半速错位声道、听起来糊；合成输出另做峰值归一化到 0.85（Kokoro 原峰值仅 0.35、偏小声）。已知限制：Kokoro 合成 RTF≈1.0，长回答边合边播仍可能断流（短句场景可接受）；双 worker 并行合成已实测无加速（内存带宽瓶颈，`synthesize_clauses_parallel` 保留备查）。根治方向为给 Kokoro 走 CoreML 执行提供商（当前预编译静态库未带 CoreML EP）。触发打断的连续麦克风聆听为下一步 |
+| 流式播放（已实现） | `StreamingPlayer` 独立播放线程：小句合成完即入队边播边合成下一句，`--playback-sink null` 可无声测时序；队列带 generation 打断机制（`interrupt()` 清空+作废在途块，状态机有单测）、欠载统计与预缓冲（Kokoro 流式加 2 秒预缓冲）。小句切分上限 12 字（无标点长句强制切、标点优先），提问 prompt 要求第一句不超过 12 字先给结论，压低首音延迟；破折号等装饰标点在合成前换成逗号（ Kokoro 词典 OOV）。**声道填充修复（真人试听确认）**：回调必须按帧把单声道样本复制到每个声道（`fill_channels`），逐槽位顺序填充会把信号拆成两路半速错位声道、听起来糊；合成输出另做峰值归一化到 0.85（Kokoro 原峰值仅 0.35、偏小声）。Kokoro 已改用 float 模型（RTF≈0.27，队列始终领先、断流实测≈0；int8 在 ARM 上 RTF 0.94~1.7 已弃用，双 worker 并行合成亦实测无加速故未启用）。CoreML 实验已验证不可行：共享库构建下 Kokoro 的 TopK 动态形状让 CoreML EP 直接崩溃，故已移除该通道（`D2BUDDY_TTS_PROVIDER` 仅作实验开关）。触发打断的连续麦克风聆听为下一步 |
 
 `poc-samples/` 里有同一句话的三个后端样本（`kokoro.wav` / `melo.wav` / `piper.wav`）
 和语速梯度样本（`speed-0.8/1.0/1.2.wav`，Kokoro），可直接播放对比清晰度与语速。

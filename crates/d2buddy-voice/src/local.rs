@@ -97,7 +97,11 @@ impl LocalModels {
             sensevoice_model: sense_dir.join("model.int8.onnx"),
             sensevoice_tokens: sense_dir.join("tokens.txt"),
             silero_vad: models_dir.join("silero_vad.onnx"),
-            kokoro_model: kokoro_dir.join("model.int8.onnx"),
+            kokoro_model: kokoro_dir.join(if kokoro_dir.join("model.onnx").exists() {
+                "model.onnx"
+            } else {
+                "model.int8.onnx"
+            }),
             kokoro_voices: kokoro_dir.join("voices.bin"),
             kokoro_tokens: kokoro_dir.join("tokens.txt"),
             kokoro_data_dir: kokoro_dir.join("espeak-ng-data"),
@@ -194,6 +198,12 @@ impl LocalModels {
 }
 
 fn find_kokoro_dir(models_dir: &Path) -> Result<PathBuf> {
+    // float32 包优先：实测 int8 在 ARM 上 RTF≈1.0+（疑似反量化开销），
+    // float 版走 MLAS fp32 内核可能更快（见 README 标定更新）。
+    let float_dir = models_dir.join("kokoro-multi-lang-v1_1");
+    if float_dir.join("model.onnx").is_file() {
+        return Ok(float_dir);
+    }
     let preferred = models_dir.join("kokoro-int8-multi-lang-v1_1");
     if preferred.is_dir() {
         return Ok(preferred);
@@ -263,7 +273,17 @@ fn make_kokoro_tts(models: &LocalModels, num_threads: i32) -> Result<OfflineTts>
             },
             num_threads,
             debug: false,
-            provider: Some("cpu".into()),
+            // 默认 cpu。实验开关 D2BUDDY_TTS_PROVIDER=coreml 可在共享库构建下试 CoreML，
+            // 但实测 Kokoro 的 TopK 动态形状会让 CoreML EP 崩溃（未捕获 Ort 异常），
+            // 故不作为默认；静态库构建下该 EP 本就被禁用（自动回退日志）。
+            provider: Some(
+                std::env::var("D2BUDDY_TTS_PROVIDER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "cpu".into())
+                    .trim()
+                    .to_string(),
+            ),
             ..Default::default()
         },
         rule_fsts: Some(models.kokoro_rule_fsts.clone()),

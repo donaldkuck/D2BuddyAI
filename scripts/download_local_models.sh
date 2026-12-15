@@ -28,7 +28,9 @@ fetch_extract() {
 
 fetch_extract "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2" "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
 fetch_extract "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-fetch_extract "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2" "kokoro-int8-multi-lang-v1_1.tar.bz2"
+# Kokoro 用 float32 包：实测 int8 在 Apple Silicon 上 RTF≈0.94~1.7（反量化/算子回退），
+# float 版 RTF≈0.27 且 CER 同档；int8 包仅在 float 不可用时作回退（代码自动识别目录）。
+fetch_extract "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2" "kokoro-multi-lang-v1_1.tar.bz2"
 # MeloTTS 中英（默认 TTS 后端，内置中文前端；包内 int8 是 LFS 指针未使用，代码用 float model.onnx）
 fetch_extract "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2" "vits-melo-tts-zh_en.tar.bz2"
 # Piper 中文（流式播放自动后端；运行时还需系统 espeak-ng 做音素化：macOS `brew install espeak-ng`）

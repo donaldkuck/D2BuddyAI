@@ -10,14 +10,15 @@ default = []
 # 本地离线管线：cpal 音频 I/O + sherpa-onnx（SenseVoice ASR / Silero VAD / Kokoro TTS）
 # + sonora（纯 Rust WebRTC AEC3 回声消除）。
 # 默认关闭：开启后首次构建会下载 sherpa-onnx 预编译静态库，体积与耗时都明显增加。
-local = ["dep:sherpa-onnx", "dep:cpal", "dep:sonora"]
+local-audio = ["dep:cpal", "dep:sonora"]
+local = ["local-audio", "dep:sherpa-onnx", "sherpa-onnx/static"]
 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 
 cpal = { version = "0.15", optional = true }
-sherpa-onnx = { version = "2", optional = true }
+sherpa-onnx = { version = "2", optional = true, default-features = false }
 sonora = { version = "0.3", optional = true }
 
 [dev-dependencies]
