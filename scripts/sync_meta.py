@@ -155,6 +155,8 @@ def build_meta(constants: dict, existing: dict) -> dict:
             "counters": overlay.get("counters") or [],
             "good_against": overlay.get("good_against") or [],
             "playstyle_notes": overlay.get("playstyle_notes") or "",
+            # 动态统计字段由 sync_stats.py 维护，静态同步时原样保留不覆盖。
+            "stats": overlay.get("stats"),
             "attributes": {
                 "primary_attr": hv.get("primary_attr") or "",
                 "strength_base": hv.get("base_str") or 0,
@@ -185,6 +187,11 @@ def build_meta(constants: dict, existing: dict) -> dict:
         "valid_items": sorted(items.keys()),
         "heroes": heroes,
         "items": items,
+        # 动态统计（sync_stats.py 维护）原样保留。
+        "matchups": existing.get("matchups") or {},
+        "synergies": existing.get("synergies") or {},
+        "stats_generated_at": existing.get("stats_generated_at"),
+        "stats_source": existing.get("stats_source"),
     }
 
 

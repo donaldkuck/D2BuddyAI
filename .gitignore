@@ -1,5 +1,6 @@
 /target
 /models/
+/scripts/.cache_stats/
 config.toml
 *.log
 .DS_Store

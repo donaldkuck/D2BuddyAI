@@ -32,6 +32,86 @@ pub struct MetaData {
     /// `valid_items` 仍是白名单真相源；此表提供价格/属性/技能说明供 prompt 引用。
     #[serde(default)]
     pub items: HashMap<String, ItemMeta>,
+    /// 动态统计（sync_stats.py 生成）：对抗矩阵，键为 `短名>短名`（从左视角胜率）。
+    #[serde(default)]
+    pub matchups: HashMap<String, MatchupStat>,
+    /// 同队组合统计，键为排序后短名以 `+` 连接（无方向）。
+    #[serde(default)]
+    pub synergies: HashMap<String, MatchupStat>,
+    /// 动态统计生成时间（ISO 字符串）与来源说明，静态同步时原样保留。
+    #[serde(default)]
+    pub stats_generated_at: Option<String>,
+    #[serde(default)]
+    pub stats_source: Option<String>,
+}
+
+/// 对局统计（单英雄总体，数据源 OpenDota heroStats/benchmarks/durations）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeroStats {
+    /// 近期公共匹配总体胜率（0~1）。
+    #[serde(default)]
+    pub win_rate: Option<f64>,
+    #[serde(default)]
+    pub pub_pick: u64,
+    #[serde(default)]
+    pub pro_win_rate: Option<f64>,
+    #[serde(default)]
+    pub pro_pick: u64,
+    /// 分段胜率：索引 0 对应段位 1，pick 为 0 的段位记 0.0。
+    #[serde(default)]
+    pub bracket_win_rates: Vec<f64>,
+    #[serde(default)]
+    pub benchmarks: HeroBenchmarks,
+    #[serde(default)]
+    pub duration_win_rates: DurationWinRates,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeroBenchmarks {
+    #[serde(default)]
+    pub gold_per_min: Option<f64>,
+    #[serde(default)]
+    pub xp_per_min: Option<f64>,
+    #[serde(default)]
+    pub hero_damage_per_min: Option<f64>,
+    #[serde(default)]
+    pub kills_per_min: Option<f64>,
+    #[serde(default)]
+    pub deaths_per_min: Option<f64>,
+    #[serde(default)]
+    pub assists_per_min: Option<f64>,
+    #[serde(default)]
+    pub last_hits_per_min: Option<f64>,
+    #[serde(default)]
+    pub tower_damage_per_min: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DurationWinRates {
+    /// <25 分钟胜率。
+    #[serde(default)]
+    pub early: Option<f64>,
+    /// 25–45 分钟胜率。
+    #[serde(default)]
+    pub mid: Option<f64>,
+    /// >45 分钟胜率。
+    #[serde(default)]
+    pub late: Option<f64>,
+}
+
+/// 一对英雄的交锋/组合统计（matchups 为有向，synergies 为同队无向）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MatchupStat {
+    #[serde(default)]
+    pub games: u64,
+    #[serde(default)]
+    pub wins: u64,
+    /// `wins/games` 原始胜率（0~1），小样本时 prompt 侧需结合 games 判断。
+    #[serde(default)]
+    pub win_rate: f64,
+    /// OpenDota matchups 接口的 advantage 校准值（仅 matchups 有，synergies 为 None）。
+    #[serde(default)]
+    pub advantage: Option<f64>,
 }
 
 /// 单件装备的属性与说明（由 sync_meta.py 从官方常量生成，勿手改，去脚本里改）。
@@ -160,6 +240,14 @@ pub struct HeroMeta {
     /// 技能列表（dotaconstants 生成，按游戏内顺序）。
     #[serde(default)]
     pub abilities: Vec<AbilityMeta>,
+    /// 动态统计（sync_stats.py 生成；静态同步时保留不覆盖）。
+    #[serde(default)]
+    pub stats: Option<HeroStats>,
+}
+
+/// 英雄内部名 -> 短名（去掉 npc_dota_hero_ 前缀），统计键用短名以缩短键身。
+pub fn hero_short_name(npc_name: &str) -> &str {
+    npc_name.strip_prefix("npc_dota_hero_").unwrap_or(npc_name)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -206,6 +294,40 @@ impl MetaStore {
 
     pub fn hero(&self, internal_name: &str) -> Option<&HeroMeta> {
         self.data.heroes.get(internal_name)
+    }
+
+    pub fn hero_stats(&self, internal_name: &str) -> Option<&HeroStats> {
+        self.hero(internal_name).and_then(|h| h.stats.as_ref())
+    }
+
+    /// 有向对抗统计：`hero` 对 `against` 的胜率（短名键 `a>b`）。
+    pub fn matchup(&self, hero: &str, against: &str) -> Option<&MatchupStat> {
+        let key = format!("{}>{}", hero_short_name(hero), hero_short_name(against));
+        self.data.matchups.get(&key)
+    }
+
+    /// 同队组合统计（无向，键按短名字母序）。
+    pub fn synergy(&self, a: &str, b: &str) -> Option<&MatchupStat> {
+        let (x, y) = (hero_short_name(a), hero_short_name(b));
+        let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+        self.data.synergies.get(&format!("{lo}+{hi}"))
+    }
+
+    /// 数据上最难打的对手（本英雄视角胜率最低的若干条，要求最少场次）。
+    /// 返回 (对手完整内部名, 统计) 按胜率升序。
+    pub fn weak_matchups(&self, hero: &str, min_games: u64, limit: usize) -> Vec<(String, &MatchupStat)> {
+        let short = hero_short_name(hero);
+        let prefix = format!("{short}>");
+        let mut rows: Vec<(String, &MatchupStat)> = self
+            .data
+            .matchups
+            .iter()
+            .filter(|(k, v)| k.starts_with(&prefix) && v.games >= min_games)
+            .map(|(k, v)| (format!("npc_dota_hero_{}", &k[prefix.len()..]), v))
+            .collect();
+        rows.sort_by(|a, b| a.1.win_rate.partial_cmp(&b.1.win_rate).unwrap_or(std::cmp::Ordering::Equal));
+        rows.truncate(limit);
+        rows
     }
 
     pub fn item(&self, internal_name: &str) -> Option<&ItemMeta> {
@@ -277,8 +399,19 @@ mod tests {
                          "base_attack_min": 29, "base_attack_max": 33, "move_speed": 315},
           "abilities": [{"name": "antimage_mana_void", "display_name": "Mana Void",
                          "ultimate": true, "cooldowns": ["100", "85", "70"],
-                         "mana_costs": ["225"], "description": "damage per mana missing"}]
+                         "mana_costs": ["225"], "description": "damage per mana missing"}],
+          "stats": {"win_rate": 0.481, "pub_pick": 365333, "pro_win_rate": 0.54, "pro_pick": 11,
+                    "bracket_win_rates": [0.49, 0.49, 0.48],
+                    "benchmarks": {"gold_per_min": 608},
+                    "duration_win_rates": {"early": 0.45, "mid": 0.52, "late": 0.55}}
         }
+      },
+      "matchups": {
+        "antimage>axe": {"games": 62, "wins": 27, "win_rate": 0.435, "advantage": 30},
+        "axe>antimage": {"games": 62, "wins": 35, "win_rate": 0.565, "advantage": 70}
+      },
+      "synergies": {
+        "antimage+crystal_maiden": {"games": 80, "wins": 44, "win_rate": 0.55}
       }
     }"#;
 
@@ -298,6 +431,18 @@ mod tests {
         assert_eq!(bfury.cost, Some(3900));
         assert!(bfury.attributes.iter().any(|a| a.contains("Damage")));
         assert_eq!(bfury.abilities[0].title, "Cleave");
+        // 动态统计查询：总体胜率、对抗矩阵、组合、弱势对线。
+        let stats = store.hero_stats("npc_dota_hero_antimage").unwrap();
+        assert_eq!(stats.win_rate, Some(0.481));
+        assert_eq!(store.matchup("npc_dota_hero_antimage", "npc_dota_hero_axe").unwrap().games, 62);
+        assert_eq!(store.matchup("npc_dota_hero_axe", "npc_dota_hero_antimage").unwrap().wins, 35);
+        assert_eq!(
+            store.synergy("npc_dota_hero_crystal_maiden", "npc_dota_hero_antimage").unwrap().games,
+            80
+        );
+        let weak = store.weak_matchups("npc_dota_hero_antimage", 30, 3);
+        assert_eq!(weak.len(), 1);
+        assert_eq!(weak[0].0, "npc_dota_hero_axe");
     }
 
     #[test]
@@ -317,6 +462,10 @@ mod tests {
         let bfury = store.item("bfury").expect("bfury present");
         assert!(bfury.cost.unwrap_or(0) > 0);
         assert!(store.check_progression_against_whitelist().is_empty());
+        // 动态统计层已并入同一文件时应可查（sync_stats.py 生成后）。
+        if store.hero_stats("npc_dota_hero_antimage").is_some() {
+            assert!(!store.data().matchups.is_empty());
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ timeout_secs = 60
 | Crate | 职责 | Phase 1 状态 |
 | :--- | :--- | :--- |
 | `d2buddy-gsi` | axum 本地 HTTP 接收官方 GSI 推送；cfg 生成/安装探测 | ✅ 已实现（字段按公开规范，真实样本待复核） |
-| `d2buddy-meta` | `meta_current.json` 全量加载、内存查询、装备白名单校验；schema v2 含装备明细（价格/组件/属性行/技能说明）、英雄基础属性与技能（冷却/耗蓝/说明），由 `sync_meta.py` 从 dotaconstants 生成并保留手工策展字段 | ✅ 已实现（128 英雄/214 装备） |
+| `d2buddy-meta` | `meta_current.json` 全量加载、内存查询、装备白名单校验；schema v2 含装备明细（价格/组件/属性行/技能说明）、英雄基础属性与技能（冷却/耗蓝/说明），由 `sync_meta.py` 从 dotaconstants 生成并保留手工策展字段；动态统计层（胜率/分段胜率/时长胜率/同段位中位水平/对抗矩阵/同队组合）由 `sync_stats.py` 从 OpenDota API 生成并合并进同一文件 | ✅ 已实现（128 英雄/214 装备/9406 条对抗/212 组合） |
 | `d2buddy-core` | 快照差分（`GameEvent`）、分组冷却+全局间隔过滤、局势摘要压缩 | ✅ 已实现（含单测） |
 | `d2buddy-llm` | 文本 LLM trait（整段+chat 双消息+流式）、带白名单约束的 Prompt、OpenAI 兼容 HTTP 实现、Mock/未配置实现 | ✅ 已实现（DeepSeek 真实 Key 端到端验证通过，见下） |
 | `d2buddy-voice` | 全双工语音配置契约（三种触发模式）+ 本地离线管线（feature `local`：Silero VAD / SenseVoice ASR / Melo+Kokoro TTS / cpal I/O） | ✅ 离线 POC 已跑通（见下「本地离线语音 POC」）；唤醒词/回声消除未做 |
@@ -83,6 +83,12 @@ timeout_secs = 60
   工作区根目录的 `config.toml` 已配好 DeepSeek（Key 从环境变量注入，
   文件本身不含 Key 且已被 gitignore），启动前执行
   `export DEEPSEEK_API_KEY="$(cat ~/deepseek.key)"` 即可。
+- 动态统计同步已完成：`python3 scripts/sync_stats.py` 从 OpenDota 拉取 heroStats/
+  benchmarks/durations/matchups 与 Explorer 同队组合聚合，合并进
+  `meta_current.json`（128 英雄胜率与中位水平、9406 条有向对抗≥30 场、
+  212 组同队组合≥20 场，原始响应缓存在 `scripts/.cache_stats/` 可续跑）。
+  Prompt 已注入总体胜率、时长胜率、金钱/伤害中位和数据上最难打的对手。
+  注意 matchups/synergies 来自解析比赛子集，样本数十场量级、仅供方向参考。
 
 ## 本地离线语音 POC（feature `voice-local`，2026-12-11 实测）
 

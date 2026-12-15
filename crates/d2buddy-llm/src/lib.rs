@@ -401,6 +401,56 @@ pub fn build_live_chat_prompt(
             user.push_str(&format!("\n技能: {}", parts.join("、")));
         }
     }
+    // 动态统计（OpenDota 近期样本）：胜率/时长胜率/同段位中位水平与弱势对线。
+    // 样本量小的指标不注入，避免模型把噪声当结论。
+    if let Some(meta) = hero_meta {
+        if let Some(stats) = &meta.stats {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(wr) = stats.win_rate {
+                parts.push(format!("胜率{:.1}%", wr * 100.0));
+            }
+            if stats.pub_pick > 0 {
+                parts.push(format!("出场{}场", stats.pub_pick));
+            }
+            if let Some(gpm) = stats.benchmarks.gold_per_min {
+                parts.push(format!("同段位金钱/分中位{:.0}", gpm));
+            }
+            if let Some(dpm) = stats.benchmarks.hero_damage_per_min {
+                parts.push(format!("英雄伤害/分中位{:.0}", dpm));
+            }
+            if !parts.is_empty() {
+                let d = &stats.duration_win_rates;
+                let fmt = |v: Option<f64>| match v {
+                    Some(x) => format!("{:.0}%", x * 100.0),
+                    None => "-".to_string(),
+                };
+                user.push_str(&format!(
+                    "\n统计(近期): {} 时长胜率 前期{}/中期{}/后期{}",
+                    parts.join(" "),
+                    fmt(d.early),
+                    fmt(d.mid),
+                    fmt(d.late)
+                ));
+            }
+        }
+        if let Some(hero_name) = snapshot.hero_name.as_deref() {
+            let weak = store.weak_matchups(hero_name, 30, 3);
+            if !weak.is_empty() {
+                let parts: Vec<String> = weak
+                    .iter()
+                    .map(|(name, st)| {
+                        format!(
+                            "{} (胜率{:.0}%, {}场)",
+                            d2buddy_meta::hero_short_name(name),
+                            st.win_rate * 100.0,
+                            st.games
+                        )
+                    })
+                    .collect();
+                user.push_str(&format!("\n数据上较难打的对手: {}", parts.join("、")));
+            }
+        }
+    }
     // 当前已出装备的属性行（内部名保留以便模型对应中文俗称）。
     let item_lines: Vec<String> = snapshot
         .items
@@ -473,7 +523,11 @@ mod tests {
                               "base_armor":2,"move_speed":315,"attack_range":150},
                 "abilities":[{"name":"antimage_mana_void","display_name":"Mana Void",
                               "ultimate":true,"cooldowns":["100","85","70"],
-                              "mana_costs":["225"],"description":"dmg per mana"}]}}}"#,
+                              "mana_costs":["225"],"description":"dmg per mana"}],
+                "stats":{"win_rate":0.481,"pub_pick":365333,
+                         "benchmarks":{"gold_per_min":608,"hero_damage_per_min":900},
+                         "duration_win_rates":{"early":0.45,"mid":0.52,"late":0.55}}}},
+                "matchups":{"antimage>axe":{"games":62,"wins":27,"win_rate":0.435}}}"#,
         )
         .unwrap()
     }
@@ -503,6 +557,9 @@ mod tests {
         assert!(chat.user.contains("Mana Void"), "user: {}", chat.user);
         assert!(chat.user.contains("Battle Fury"), "user: {}", chat.user);
         assert!(chat.user.contains("+ 50 Damage"), "user: {}", chat.user);
+        assert!(chat.user.contains("胜率48.1%"), "user: {}", chat.user);
+        assert!(chat.user.contains("较难打的对手"), "user: {}", chat.user);
+        assert!(chat.user.contains("axe"), "user: {}", chat.user);
         let out2 = MockLlm.complete_chat(&chat).await.unwrap();
         assert!(out2.contains("Mock教练"));
     }
