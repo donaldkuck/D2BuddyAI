@@ -86,6 +86,9 @@ struct AppConfig {
     /// 游戏模式口径："auto"（用 GSI 推送，未推送按排位）| "turbo" | "ranked" | "allpick"。
     #[serde(default)]
     game_mode: Option<String>,
+    /// 玩家段位偏好（1=先锋 … 7=神话，8=冠绝）：胜率统计优先取该分段口径。
+    #[serde(default)]
+    stats_bracket: Option<u8>,
     #[serde(default = "default_meta_path")]
     meta_path: String,
     #[serde(default)]
@@ -109,6 +112,7 @@ impl Default for AppConfig {
         Self {
             gsi_port: default_gsi_port(),
             game_mode: None,
+            stats_bracket: None,
             meta_path: default_meta_path(),
             llm: LlmConfig::default(),
             voice: d2buddy_voice::VoiceConfig::default(),
@@ -1660,7 +1664,11 @@ async fn main() -> Result<()> {
 
     let config = load_config(args.config.as_deref())?;
     config.voice.validate().context("voice config invalid")?;
-    let store = load_meta(args.meta.as_deref(), &config.meta_path)?;
+    let mut store = load_meta(args.meta.as_deref(), &config.meta_path)?;
+    store.set_bracket(config.stats_bracket);
+    if let Some(b) = store.bracket() {
+        println!("[meta] winrate bracket preference set to {b}");
+    }
 
     if args.voice_tts_text.is_some() || args.voice_asr_wav.is_some() || args.voice_kws_test.is_some() || args.voice_chat_wav.is_some() || args.voice_mic || args.voice_listen || args.voice_bench {
         return run_voice_mode(&args, &config, &store).await;

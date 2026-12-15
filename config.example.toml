@@ -1,6 +1,6 @@
 # D2Buddy AI 配置模板 —— 复制为 config.toml 后按需修改。
-# 工作区根目录已提供 data/meta_current.json（Phase 1 示例数据，正式数据由
-# sync_meta.py 流水线在 Sprint 0 定版后替换）。
+# 工作区根目录已提供 data/meta_current.json（sync_meta.py + sync_stats.py 生成的
+# 当前版本静态常识 + OpenDota 动态统计；更新见 scripts/ 下两个脚本）。
 
 # GSI 本地监听端口（对应 gamestate_integration_d2buddy.cfg 里的 uri 端口）
 gsi_port = 3000
@@ -8,6 +8,10 @@ gsi_port = 3000
 # 游戏模式口径："auto"（用 GSI 推送模式，未推送时按排位）| "turbo" | "ranked" | "allpick"
 # Turbo 胜率与常规局不同：开启后 BP 推荐与局内统计改用 Turbo 专属胜率。
 game_mode = "auto"
+
+# 玩家段位（1=先锋 2=卫士 3=骑士 4=尊享 5=传说 6=万古 7=超凡 8=冠绝）：
+# 设置后胜率统计优先用该分段口径；注释掉表示用全段混合总体胜率。
+# stats_bracket = 6
 
 # 最新版本知识库文件路径（相对路径以启动时的工作目录为基准）
 meta_path = "data/meta_current.json"

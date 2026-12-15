@@ -342,7 +342,9 @@ const SYSTEM_RULES: &str = "\
 1) 只输出对玩家当前这一局有帮助的简短建议（口播场景默认一到两句话）；\
 2) 推荐装备只能从给定的当前版本有效装备白名单中选择，禁止推荐已移除/不存在的装备；\
 3) 不确定的信息不要编造；\
-4) 禁止输出任何自动操作/注入游戏的建议。";
+4) 禁止输出任何自动操作/注入游戏的建议；\
+5) 统计数据是样本估计：引用胜率时尽量带样本场次，对抗/组合数据样本较小且偏高分段，\
+不要把单条胜率表述为必然结论，必要时说明只是数据倾向。";
 
 /// 构建「主动提醒」类提示词（局中事件触发），注入局势摘要 + 白名单。
 pub fn build_live_chat_prompt(
@@ -407,11 +409,15 @@ pub fn build_live_chat_prompt(
         if let Some(stats) = &meta.stats {
             let mut parts: Vec<String> = Vec::new();
             // Turbo 局用 Turbo 专属胜率口径（与常规局差异常可达数个百分点）。
-            let (wr_opt, wr_label) = if snapshot.game_mode.as_deref() == Some("turbo") {
-                (stats.turbo_win_rate.or(stats.win_rate), "Turbo胜率")
-            } else {
-                (stats.win_rate, "胜率")
-            };
+            let (wr_opt, wr_label): (Option<f64>, String) =
+                if snapshot.game_mode.as_deref() == Some("turbo") {
+                    (stats.turbo_win_rate.or(stats.win_rate), "Turbo胜率".to_string())
+                } else if let Some(b) = store.bracket() {
+                    // 段位偏好命中时用分段胜率并注明口径，避免全段混合胜率误导。
+                    (store.win_rate_for(stats), format!("胜率(段位{b})"))
+                } else {
+                    (stats.win_rate, "胜率".to_string())
+                };
             if let Some(wr) = wr_opt {
                 parts.push(format!("{wr_label}{:.1}%", wr * 100.0));
             }

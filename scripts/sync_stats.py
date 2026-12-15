@@ -2,7 +2,7 @@
 """动态统计同步：OpenDota API -> 并入 data/meta_current.json。
 
 静态数据（属性/技能/装备）由 sync_meta.py 维护；本脚本补齐随对局变化的统计：
-- heroStats：各英雄总体/分段/职业胜率与出场量（近 30 天公共匹配口径）
+- heroStats：各英雄总体/分段/职业胜率与出场量（OpenDota 近期公共匹配口径，窗口以官方为准）
 - benchmarks：各英雄同段位中位水平（金钱/分、经验/分、英雄伤害/分等）
 - durations：时长分桶胜率（前期/中期/后期强弱曲线）
 - heroes/{id}/matchups：对抗矩阵（该英雄对每个对手的场次/胜场/advantage）

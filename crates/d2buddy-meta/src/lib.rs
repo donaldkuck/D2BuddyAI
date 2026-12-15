@@ -279,11 +279,34 @@ pub struct ItemProgression {
 #[derive(Debug, Clone)]
 pub struct MetaStore {
     data: MetaData,
+    /// 用户段位偏好（1..=8：1 Herald … 7 Divine, 8 Immortal），
+    /// 设置后总体胜率优先取该段胜率（该段无样本时回退总体），避免用全段混合口径误导。
+    bracket: Option<u8>,
 }
 
 impl MetaStore {
     pub fn from_data(data: MetaData) -> Self {
-        Self { data }
+        Self { data, bracket: None }
+    }
+
+    pub fn set_bracket(&mut self, bracket: Option<u8>) {
+        self.bracket = bracket.filter(|b| (1..=8).contains(b));
+    }
+
+    pub fn bracket(&self) -> Option<u8> {
+        self.bracket
+    }
+
+    /// 有效胜率：段位偏好命中且该段有样本时用分段胜率，否则用总体胜率。
+    pub fn win_rate_for(&self, stats: &HeroStats) -> Option<f64> {
+        if let Some(b) = self.bracket {
+            if let Some(v) = stats.bracket_win_rates.get((b - 1) as usize) {
+                if *v > 0.0 {
+                    return Some(*v);
+                }
+            }
+        }
+        stats.win_rate
     }
 
     pub fn load_from_str(text: &str) -> Result<Self> {
@@ -383,13 +406,23 @@ impl MetaStore {
             let mut score = 0.0f64;
             let mut reasons: Vec<String> = Vec::new();
             if let Some(stats) = &hero.stats {
-                let (wr, wr_label) = if is_turbo {
+                // 基础胜率口径：Turbo 专属 > 段位偏好分段胜率 > 总体胜率。
+                let bracket_hit = self.bracket.is_some_and(|b| {
+                    stats
+                        .bracket_win_rates
+                        .get((b - 1) as usize)
+                        .map(|v| *v > 0.0)
+                        .unwrap_or(false)
+                });
+                let (wr, wr_label): (Option<f64>, String) = if is_turbo {
+                    (stats.turbo_win_rate.or(stats.win_rate), "Turbo胜率".to_string())
+                } else if bracket_hit {
                     (
-                        stats.turbo_win_rate.or(stats.win_rate),
-                        "Turbo胜率",
+                        self.win_rate_for(stats),
+                        format!("段位{}胜率", self.bracket.unwrap()),
                     )
                 } else {
-                    (stats.win_rate, "总体胜率")
+                    (self.win_rate_for(stats), "总体胜率".to_string())
                 };
                 if let Some(wr) = wr {
                     score += (wr - 0.5) * 40.0;
@@ -405,7 +438,9 @@ impl MetaStore {
             for e in enemy {
                 if let Some(m) = self.matchup(name, e) {
                     if m.games >= 30 {
-                        m_sum += m.win_rate - 0.5;
+                        // 小样本平滑（先验 50% + K=20）：避免数十场样本的极端胜率主导排序。
+                        let smoothed = (m.wins as f64 + 10.0) / (m.games as f64 + 20.0);
+                        m_sum += smoothed - 0.5;
                         m_count += 1;
                         if best_matchup.map(|(_, b)| m.win_rate > b.win_rate).unwrap_or(true) {
                             best_matchup = Some((e.as_str(), m));
@@ -435,7 +470,8 @@ impl MetaStore {
             for a in ally {
                 if let Some(s) = self.synergy(name, a) {
                     if s.games >= 20 {
-                        s_sum += s.win_rate - 0.5;
+                        let smoothed = (s.wins as f64 + 10.0) / (s.games as f64 + 20.0);
+                        s_sum += smoothed - 0.5;
                         s_count += 1;
                         if best_synergy.map(|(_, b)| s.win_rate > b.win_rate).unwrap_or(true) {
                             best_synergy = Some((a.as_str(), s));
@@ -649,6 +685,23 @@ mod tests {
         assert!(!ranked2.iter().any(|c| c.hero == "npc_dota_hero_axe"));
         let ap = store.recommend_heroes(&[], &enemy, &[], Some("allpick"));
         assert!(ap.iter().any(|c| c.hero == "npc_dota_hero_axe"));
+    }
+
+    #[test]
+    fn bracket_preference_selects_segment_winrate() {
+        let mut store = MetaStore::load_from_str(SAMPLE).unwrap();
+        let stats = store.hero_stats("npc_dota_hero_antimage").unwrap().clone();
+        // 无偏好：总体胜率。
+        assert_eq!(store.win_rate_for(&stats), Some(0.481));
+        // 段位 3 有样本（0.48）：用分段口径。
+        store.set_bracket(Some(3));
+        assert_eq!(store.win_rate_for(&stats), Some(0.48));
+        // 段位 8 在样本里无数据（越界）：回退总体。
+        store.set_bracket(Some(8));
+        assert_eq!(store.win_rate_for(&stats), Some(0.481));
+        // 非法段位被过滤。
+        store.set_bracket(Some(9));
+        assert_eq!(store.bracket(), None);
     }
 
     #[test]
