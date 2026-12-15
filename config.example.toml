@@ -61,4 +61,10 @@ minimap_roi = [0.0, 0.735, 0.133, 0.265]
 scoreboard_roi = [0.27, 0.04, 0.46, 0.44]
 scoreboard_item_x0 = 0.50
 scoreboard_item_dx = 0.052
+# 分析模式："local_cv"（本地模板匹配，离线默认）| "vlm"（视觉大模型，任意布局免校准，需联网）
+provider = "local_cv"
+# VLM 专用配置（OpenAI 兼容接口；留空时继承 [llm] 的 base_url/model/api_key_env）
+# vlm_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# vlm_model = "qwen-vl-max"
+# vlm_api_key_env = "DASHSCOPE_API_KEY"
 minimap_interval_sec = 4

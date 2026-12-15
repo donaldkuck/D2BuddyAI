@@ -34,6 +34,22 @@ pub struct VisionConfig {
     pub scoreboard_item_x0: f32,
     #[serde(default = "default_scoreboard_item_dx")]
     pub scoreboard_item_dx: f32,
+    /// 分析模式："local_cv"（本地模板匹配，离线默认）| "vlm"（视觉大模型，免校准但需联网与完整布局理解）。
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    /// VLM 接口基地址（OpenAI 兼容；为空时由上层用 [llm] 的 base_url 兜底）。
+    #[serde(default)]
+    pub vlm_base_url: Option<String>,
+    /// VLM 模型名（如 qwen-vl-max / gpt-4o-mini）；为空时用 [llm] 的 model。
+    #[serde(default)]
+    pub vlm_model: Option<String>,
+    /// VLM 的 API Key 环境变量名；为空时用 [llm] 的 api_key_env。
+    #[serde(default)]
+    pub vlm_api_key_env: Option<String>,
+}
+
+fn default_provider() -> String {
+    "local_cv".to_string()
 }
 
 fn default_interval_sec() -> u32 {
@@ -65,6 +81,10 @@ impl Default for VisionConfig {
             scoreboard_roi: default_scoreboard_roi(),
             scoreboard_item_x0: default_scoreboard_item_x0(),
             scoreboard_item_dx: default_scoreboard_item_dx(),
+            provider: default_provider(),
+            vlm_base_url: None,
+            vlm_model: None,
+            vlm_api_key_env: None,
         }
     }
 }
@@ -402,6 +422,129 @@ pub fn capture_minimap_summary(_config: &VisionConfig) -> Result<Option<String>,
     Err("当前构建未包含截图捕获（需要 --features voice-vision）".into())
 }
 
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars).collect();
+        format!("{cut}…")
+    }
+}
+
+/// 把 VLM 返回的文本解析成注入 prompt 的摘要行（容忍代码块包裹与多余文字）。
+pub fn parse_vlm_summary(content: &str) -> String {
+    let cleaned: String = content
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) else {
+        return truncate_str(cleaned.trim(), 800);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&cleaned[start..=end]) else {
+        return truncate_str(cleaned.trim(), 800);
+    };
+    let mut lines = Vec::new();
+    for key in ["minimap_summary", "enemy_items", "lane_states", "visible_units", "notes"] {
+        if let Some(val) = v.get(key) {
+            let rendered = match val {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            if !rendered.trim().is_empty() {
+                lines.push(format!("{key}: {rendered}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        truncate_str(cleaned.trim(), 800)
+    } else {
+        lines.join("；")
+    }
+}
+
+/// 把游戏窗口图像发给视觉大模型（OpenAI 兼容接口），返回结构化摘要文本。
+/// 图像先缩放到宽 1280 并 JPEG 压缩（隐私与体积）；调用方在日志中已提示发送行为。
+#[cfg(feature = "capture")]
+pub async fn analyze_image_vlm(
+    img: &image::RgbaImage,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    own_team: Option<&str>,
+) -> Result<String, String> {
+    use base64::Engine;
+    let resized = if img.width() > 1280 {
+        let scale = 1280.0 / img.width() as f32;
+        let h = (img.height() as f32 * scale) as u32;
+        image::imageops::resize(img, 1280, h.max(1), image::imageops::FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let mut jpeg_buf: Vec<u8> = Vec::new();
+    {
+        // JPEG 不支持透明通道：先转 RGB8 再编码。
+        let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
+        let mut cursor = std::io::Cursor::new(&mut jpeg_buf);
+        rgb.write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .map_err(|e| format!("encode jpeg: {e}"))?;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
+    let team_note = own_team
+        .map(|t| format!("玩家队伍: {t}。"))
+        .unwrap_or_default();
+    let prompt = format!(
+        "你是 Dota 2 视觉信息提取器。{team_note}仔细看这张游戏截图，只输出一个 JSON 对象，不要任何额外文字。\
+         字段: minimap_summary(小地图上红绿单位大致分布一句话), \
+         enemy_items(记分板中敌方各英雄的装备列表，键为英雄名或位置，值含中文装备名与英文内部名), \
+         lane_states(各路兵线与英雄位置一句话), visible_units(主画面当前可见的敌方英雄或关键单位一句话)。\
+         不确定的字段写\"不确定\"，不要编造。"
+    );
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}}
+        ]}],
+        "temperature": 0.1,
+    });
+    let client = reqwest::Client::new();
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut req = client.post(&endpoint).json(&body);
+    if let Some(k) = api_key {
+        req = req.bearer_auth(k);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("vlm request to {endpoint}: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("vlm http {status}: {}", truncate_str(&text, 400)));
+    }
+    let parsed: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("vlm response parse: {e}"))?;
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "vlm response missing choices[0].message.content".to_string())?;
+    Ok(parse_vlm_summary(content))
+}
+
+#[cfg(not(feature = "capture"))]
+pub async fn analyze_image_vlm(
+    _img: &image::RgbaImage,
+    _base_url: &str,
+    _model: &str,
+    _api_key: Option<&str>,
+    _own_team: Option<&str>,
+) -> Result<String, String> {
+    Err("当前构建未包含截图/VLM 支持（需要 --features voice-vision）".into())
+}
+
 /// 提问时调用：全屏截图→定位游戏窗口→整窗分析（小地图+记分板装备）返回文本；
 /// 任何失败都降级为 None（不阻塞回答）。图标模板从 icon_cache 目录读/下载。
 pub fn capture_and_analyze(
@@ -420,6 +563,37 @@ pub fn capture_and_analyze(
         Err(e) => {
             eprintln!("[vision] 全屏截图失败，已跳过视觉信息: {e}");
             None
+        }
+    }
+}
+
+/// VLM 模式提问截图：全屏截图裁剪游戏窗口后发视觉模型提取结构化信息；
+/// 失败时降级本地 CV 分析（同一帧）。每次调用都会在日志声明发送行为。
+pub async fn capture_and_analyze_vlm(
+    config: &VisionConfig,
+    own_team: Option<&str>,
+    icon_cache: &Path,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Option<String> {
+    if !config.enabled || !config.capture_on_question {
+        return None;
+    }
+    let img = match capture_game_window() {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[vision] 全屏截图失败，已跳过视觉信息: {e}");
+            return None;
+        }
+    };
+    eprintln!("[vision] VLM 模式：将游戏窗口截图发送到 {base_url}（模型 {model}，仅窗口区域）");
+    match analyze_image_vlm(&img, base_url, model, api_key, own_team).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("[vision] VLM 调用失败，降级本地 CV: {e}");
+            let templates = load_item_templates(CORE_ITEMS, icon_cache);
+            Some(analyze_full_window(&img, config, own_team, &templates))
         }
     }
 }
@@ -507,6 +681,52 @@ mod tests {
         // 整窗分析应包含小地图行与记分板行。
         let summary = analyze_full_window(&full, &cfg, Some("radiant"), &templates);
         assert!(summary.contains("记分板"), "{summary}");
+    }
+
+    #[test]
+    fn parse_vlm_summary_extracts_fields() {
+        let content = "```json\n{\"minimap_summary\":\"右上红多\",\"enemy_items\":{\"axe\":[\"blink\",\"black_king_bar\"]}}\n```";
+        let s = parse_vlm_summary(content);
+        assert!(s.contains("minimap_summary"), "{s}");
+        assert!(s.contains("blink"), "{s}");
+        // 无 JSON 时原样截断返回。
+        let plain = parse_vlm_summary("看不到记分板");
+        assert_eq!(plain, "看不到记分板");
+    }
+
+    #[cfg(feature = "capture")]
+    #[tokio::test]
+    async fn vlm_analyze_posts_image_and_parses_summary() {
+        use axum::{routing::post, Json, Router};
+        async fn handler(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
+            let url = body
+                .pointer("/messages/0/content/1/image_url/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(url.starts_with("data:image/jpeg;base64,"), "missing image data uri");
+            Json(serde_json::json!({
+                "choices": [{"message": {"content":
+                    "{\"minimap_summary\":\"右上红多\",\"enemy_items\":{\"axe\":[\"blink\"]}}"}}]
+            }))
+        }
+        let app = Router::new().route("/v1/chat/completions", post(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let img = RgbaImage::from_pixel(64, 48, Rgba([120, 80, 40, 255]));
+        let out = analyze_image_vlm(
+            &img,
+            &format!("http://{addr}/v1"),
+            "vision-test",
+            Some("sk-test"),
+            Some("radiant"),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("minimap_summary"), "{out}");
+        assert!(out.contains("blink"), "{out}");
     }
 
     #[test]

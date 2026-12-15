@@ -670,9 +670,13 @@ dependencies = [
 name = "d2buddy-vision"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
  "image",
  "reqwest",
  "serde",
+ "serde_json",
+ "tokio",
  "xcap",
 ]
 

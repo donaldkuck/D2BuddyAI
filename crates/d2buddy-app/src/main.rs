@@ -446,6 +446,40 @@ fn make_local_pipeline(
     Ok(pipeline)
 }
 
+/// 解析 VLM 设置：视觉专用配置优先，缺省继承 [llm] 的 base_url/model/api_key_env。
+/// 返回 (base_url, model, api_key)；Key 环境变量缺失时报错（由调用方降级本地 CV）。
+#[cfg(feature = "voice-local")]
+fn resolve_vlm_settings(config: &AppConfig) -> std::result::Result<(String, String, Option<String>), String> {
+    let base = config
+        .vision
+        .vlm_base_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| config.llm.base_url.clone());
+    let model = config
+        .vision
+        .vlm_model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| config.llm.model.clone());
+    let key_env = config
+        .vision
+        .vlm_api_key_env
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| config.llm.api_key_env.clone().filter(|s| !s.trim().is_empty()));
+    let key = match key_env {
+        Some(name) => Some(
+            std::env::var(&name)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| format!("环境变量 {name} 未设置（VLM 需要支持图片模型的 API Key）"))?,
+        ),
+        None => None,
+    };
+    Ok((base, model, key))
+}
+
 /// 解析唤醒词：命令行 --wake-word > 配置 voice.wake_word > 默认「小布丁」。
 /// 纯英文唤醒词会自动选英文 Gigaspeech KWS 模型（见 WakeWordDetector::new）。
 #[cfg(feature = "voice-local")]
@@ -1215,11 +1249,35 @@ async fn run_voice_listen(
                     } else {
                         // 玩家提问时主动截图取小地图信息（仅本地分析转文本，失败自动降级）。
                         let base_summary = game_ctx.summary(store);
-                        let vision_text = d2buddy_vision::capture_and_analyze(
-                            &config.vision,
-                            game_ctx.player_team().as_deref(),
-                            Path::new("models/item-icons"),
-                        );
+                        let vision_text = if config.vision.provider == "vlm" {
+                            match resolve_vlm_settings(config) {
+                                Ok((base, model, key)) => {
+                                    d2buddy_vision::capture_and_analyze_vlm(
+                                        &config.vision,
+                                        game_ctx.player_team().as_deref(),
+                                        Path::new("models/item-icons"),
+                                        &base,
+                                        &model,
+                                        key.as_deref(),
+                                    )
+                                    .await
+                                }
+                                Err(e) => {
+                                    eprintln!("[vision] VLM 配置不可用，降级本地 CV: {e}");
+                                    d2buddy_vision::capture_and_analyze(
+                                        &config.vision,
+                                        game_ctx.player_team().as_deref(),
+                                        Path::new("models/item-icons"),
+                                    )
+                                }
+                            }
+                        } else {
+                            d2buddy_vision::capture_and_analyze(
+                                &config.vision,
+                                game_ctx.player_team().as_deref(),
+                                Path::new("models/item-icons"),
+                            )
+                        };
                         if let Some(v) = &vision_text {
                             println!("[vision] 截图感知: {v}");
                         }
@@ -1512,15 +1570,35 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                             Err(e) => println!("[vision-test] 保存截图失败: {e}"),
                         }
                     }
-                    let templates = d2buddy_vision::load_item_templates(
-                        d2buddy_vision::CORE_ITEMS,
-                        Path::new("models/item-icons"),
-                    );
-                    // 自测模式无 GSI 上下文：own_team=None 时扫描全部 10 行。
-                    println!(
-                        "[vision-test] {}",
-                        d2buddy_vision::analyze_full_window(&img, &config.vision, None, &templates)
-                    );
+                    if config.vision.provider == "vlm" {
+                        match resolve_vlm_settings(config) {
+                            Ok((base, model, key)) => {
+                                match d2buddy_vision::analyze_image_vlm(
+                                    &img,
+                                    &base,
+                                    &model,
+                                    key.as_deref(),
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(s) => println!("[vision-test] VLM: {s}"),
+                                    Err(e) => println!("[vision-test] VLM 失败: {e}"),
+                                }
+                            }
+                            Err(e) => println!("[vision-test] VLM 配置不可用: {e}"),
+                        }
+                    } else {
+                        let templates = d2buddy_vision::load_item_templates(
+                            d2buddy_vision::CORE_ITEMS,
+                            Path::new("models/item-icons"),
+                        );
+                        // 自测模式无 GSI 上下文：own_team=None 时扫描全部 10 行。
+                        println!(
+                            "[vision-test] {}",
+                            d2buddy_vision::analyze_full_window(&img, &config.vision, None, &templates)
+                        );
+                    }
                 }
                 Err(e) => println!("[vision-test] 失败: {e}"),
             }
