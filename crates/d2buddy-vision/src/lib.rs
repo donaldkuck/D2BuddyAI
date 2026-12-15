@@ -10,6 +10,7 @@
 //! 计分板敌方装备图标识别、兵线深度估计为后续迭代（需要真实截图校准）。
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionConfig {
@@ -25,6 +26,14 @@ pub struct VisionConfig {
     /// 默认按 16:9 全屏 + 默认 UI 缩放估计（左下角区域），不同分辨率/UI 设置需校准。
     #[serde(default = "default_minimap_roi")]
     pub minimap_roi: [f32; 4],
+    /// 记分板(按住 Tab 时)面板 ROI（相对游戏窗口占比），装备图标网格在此区域内找。
+    #[serde(default = "default_scoreboard_roi")]
+    pub scoreboard_roi: [f32; 4],
+    /// 记分板内装备图标起始 x（ROI 宽度占比）与列步进（ROI 宽度占比）。
+    #[serde(default = "default_scoreboard_item_x0")]
+    pub scoreboard_item_x0: f32,
+    #[serde(default = "default_scoreboard_item_dx")]
+    pub scoreboard_item_dx: f32,
 }
 
 fn default_interval_sec() -> u32 {
@@ -36,6 +45,15 @@ fn default_true() -> bool {
 fn default_minimap_roi() -> [f32; 4] {
     [0.0, 0.735, 0.133, 0.265]
 }
+fn default_scoreboard_roi() -> [f32; 4] {
+    [0.27, 0.04, 0.46, 0.44]
+}
+fn default_scoreboard_item_x0() -> f32 {
+    0.50
+}
+fn default_scoreboard_item_dx() -> f32 {
+    0.052
+}
 
 impl Default for VisionConfig {
     fn default() -> Self {
@@ -44,6 +62,9 @@ impl Default for VisionConfig {
             minimap_interval_sec: default_interval_sec(),
             capture_on_question: default_true(),
             minimap_roi: default_minimap_roi(),
+            scoreboard_roi: default_scoreboard_roi(),
+            scoreboard_item_x0: default_scoreboard_item_x0(),
+            scoreboard_item_dx: default_scoreboard_item_dx(),
         }
     }
 }
@@ -127,17 +148,250 @@ pub fn analyze_minimap(img: &image::RgbaImage) -> String {
 
 /// 抓取 Dota 2 窗口的小地图区域并分析。返回 Ok(None) 表示窗口/ROI 不可用，
 /// Err 表示捕获失败（权限等）并附可读原因。需 `capture` feature。
+/// 常见核心装备内部名（记分板图标模板匹配候选集，按歧义率/价值取样而非全 214 件，
+/// 避免全量扫描的延迟与误检；冷门件不在此列，后续可扩）。
+pub const CORE_ITEMS: &[&str] = &[
+    "bfury", "black_king_bar", "blink", "manta", "power_treads", "heart",
+    "assault_cuirass", "shivas_guard", "hood_of_defiance", "pipe_of_insight",
+    "glimmer_cape", "force_staff", "shadow_blade", "silver_edge", "maelstrom",
+    "mjollnir", "radiance", "daedalus", "butterfly", "monkey_king_bar",
+    "abyssal_blade", "scythe_of_vyse", "orchid_malevolence", "bloodthorn",
+    "aghanims_scepter", "aghanims_shard", "arcane_boots", "phase_boots",
+    "boots_of_travel", "blade_mail", "heavens_halberd", "lotus_orb",
+    "linkens_sphere", "refresher_orb", "octarine_core", "satantic",
+    "spirit_vessel", "solar_crest", "guardian_greaves", "crimson_guard",
+    "echo_sabre", "diffusal_blade", "desolator", "nullifier", "harpoon",
+    "ward_observer", "ward_sentry", "dust", "gem_of_true_sight",
+];
+
+const TEMPLATE_SIZE: u32 = 24;
+
+/// 装备图标模板（24x24 灰度、零均值归一化向量）。
+#[derive(Debug, Clone)]
+pub struct IconTemplate {
+    pub name: String,
+    gray: Vec<f32>,
+}
+
+fn normalized_gray(img: &image::RgbaImage) -> Vec<f32> {
+    let resized = image::imageops::resize(
+        img,
+        TEMPLATE_SIZE,
+        TEMPLATE_SIZE,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut v: Vec<f32> = resized
+        .pixels()
+        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+        .collect();
+    let mean = v.iter().sum::<f32>() / v.len().max(1) as f32;
+    for x in &mut v {
+        *x -= mean;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-6 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+impl IconTemplate {
+    pub fn from_image(name: &str, img: &image::RgbaImage) -> Self {
+        Self { name: name.to_string(), gray: normalized_gray(img) }
+    }
+}
+
+/// 在一个图标格里找最相似模板，返回 (内部名, 相关系数)。无模板返回 None。
+pub fn match_cell(
+    cell: &image::RgbaImage,
+    templates: &[IconTemplate],
+) -> Option<(String, f32)> {
+    let v = normalized_gray(cell);
+    let mut best: Option<(String, f32)> = None;
+    for t in templates {
+        let score: f32 = v.iter().zip(&t.gray).map(|(a, b)| a * b).sum();
+        if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
+            best = Some((t.name.clone(), score));
+        }
+    }
+    best
+}
+
+/// 记分板装备格的像素矩形（x, y, w, h）。几何为估计值，靠配置校准。
+pub fn scoreboard_cell_rect(
+    img_w: u32,
+    img_h: u32,
+    config: &VisionConfig,
+    row: usize,
+    col: usize,
+) -> Option<(u32, u32, u32, u32)> {
+    let roi = config.scoreboard_roi;
+    let roi_w = roi[2] * img_w as f32;
+    let roi_h = roi[3] * img_h as f32;
+    let roi_x = roi[0] * img_w as f32;
+    let roi_y = roi[1] * img_h as f32;
+    let row_h = roi_h / 10.0;
+    let cell_h = row_h * 0.65;
+    let cy = roi_y + row as f32 * row_h + (row_h - cell_h) / 2.0;
+    let cell_w = roi_w * config.scoreboard_item_dx * 0.8;
+    let cx = roi_x + roi_w * config.scoreboard_item_x0 + col as f32 * (roi_w * config.scoreboard_item_dx);
+    let x = cx.floor() as u32;
+    let y = cy.floor() as u32;
+    if x >= img_w || y >= img_h {
+        return None;
+    }
+    let w = (cell_w as u32).min(img_w - x);
+    let h = (cell_h as u32).min(img_h - y);
+    if w < 4 || h < 4 {
+        None
+    } else {
+        Some((x, y, w, h))
+    }
+}
+
+/// 在记分板区域识别装备图标。own_team 为 radiant 时敌方在下半 5 行，dire 时在上半。
+/// 返回 (排号 0-9, 内部名, 分数)，分数 >=0.82 才保留。
+pub fn detect_scoreboard_items(
+    img: &image::RgbaImage,
+    config: &VisionConfig,
+    own_team: Option<&str>,
+    templates: &[IconTemplate],
+) -> Vec<(usize, String, f32)> {
+    if templates.is_empty() {
+        return Vec::new();
+    }
+    let rows: Vec<usize> = match own_team {
+        Some("dire") => (0..5).collect(),
+        Some("radiant") => (5..10).collect(),
+        _ => (0..10).collect(),
+    };
+    let mut hits = Vec::new();
+    for row in rows {
+        for col in 0..10 {
+            let Some((x, y, w, h)) =
+                scoreboard_cell_rect(img.width(), img.height(), config, row, col)
+            else {
+                continue;
+            };
+            let cell = image::imageops::crop_imm(img, x, y, w, h).to_image();
+            if let Some((name, score)) = match_cell(&cell, templates) {
+                if score >= 0.82 {
+                    hits.push((row, name, score));
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// 整窗分析：小地图摘要 + 记分板装备识别（同一帧全屏捕获的游戏窗口裁剪图）。
+pub fn analyze_full_window(
+    img: &image::RgbaImage,
+    config: &VisionConfig,
+    own_team: Option<&str>,
+    templates: &[IconTemplate],
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(crop) = crop_roi(img, config.minimap_roi) {
+        parts.push(analyze_minimap(&crop));
+    }
+    let hits = detect_scoreboard_items(img, config, own_team, templates);
+    if !hits.is_empty() {
+        let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
+        for (row, name, score) in &hits {
+            let label = format!("{}({:.2})", name, score);
+            match rows.iter_mut().find(|(r, _)| r == row) {
+                Some((_, names)) => names.push(label),
+                None => rows.push((*row, vec![label])),
+            }
+        }
+        let row_strs: Vec<String> = rows
+            .iter()
+            .map(|(row, names)| format!("第{}排: {}", row + 1, names.join("、")))
+            .collect();
+        parts.push(format!(
+            "记分板识别到的装备图标（模板匹配，行序从上到下）: {}",
+            row_strs.join("；")
+        ));
+    }
+    parts.join("；")
+}
+
+/// 从缓存目录加载/下载装备图标模板（下载失败的单件跳过，不阻塞）。
 #[cfg(feature = "capture")]
-pub fn capture_minimap_summary(config: &VisionConfig) -> Result<Option<String>, String> {
-    use xcap::Window;
+pub fn load_item_templates(names: &[&str], cache_dir: &Path) -> Vec<IconTemplate> {
+    let mut out = Vec::new();
+    for name in names {
+        let path = cache_dir.join(format!("{name}.png"));
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(cache_dir);
+            let url = format!(
+                "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/items/{name}.png"
+            );
+            if let Ok(resp) = reqwest::blocking::get(&url) {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes() {
+                        let _ = std::fs::write(&path, &bytes);
+                    }
+                }
+            }
+        }
+        if let Ok(img) = image::open(&path) {
+            out.push(IconTemplate::from_image(name, &img.to_rgba8()));
+        }
+    }
+    out
+}
+
+#[cfg(not(feature = "capture"))]
+pub fn load_item_templates(_names: &[&str], _cache_dir: &Path) -> Vec<IconTemplate> {
+    Vec::new()
+}
+
+/// 全屏截图并裁剪到 Dota 2 窗口区域（窗口外桌面内容不进入后续分析，保隐私）。
+#[cfg(feature = "capture")]
+pub fn capture_game_window() -> Result<image::RgbaImage, String> {
+    use xcap::{Monitor, Window};
     let windows = Window::all().map_err(|e| format!("枚举窗口失败: {e}"))?;
     let window = windows
         .into_iter()
         .find(|w| w.title().to_ascii_lowercase().contains("dota"))
         .ok_or_else(|| "未找到 Dota 2 窗口（不在对局中？）".to_string())?;
-    let img = window
+    let monitors = Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
+    let cx = window.x() + (window.width() as i32) / 2;
+    let cy = window.y() + (window.height() as i32) / 2;
+    let monitor = monitors
+        .into_iter()
+        .find(|m| {
+            cx >= m.x()
+                && cx < m.x() + m.width() as i32
+                && cy >= m.y()
+                && cy < m.y() + m.height() as i32
+        })
+        .ok_or_else(|| "Dota 窗口不在任何已连接显示器上".to_string())?;
+    let full = monitor
         .capture_image()
-        .map_err(|e| format!("截图失败（macOS 需在系统设置授予屏幕录制权限）: {e}"))?;
+        .map_err(|e| format!("全屏截图失败（macOS 需在系统设置授予屏幕录制权限）: {e}"))?;
+    let rx = (window.x() - monitor.x()).clamp(0, full.width() as i32) as u32;
+    let ry = (window.y() - monitor.y()).clamp(0, full.height() as i32) as u32;
+    let rw = window.width().min(full.width() - rx);
+    let rh = window.height().min(full.height() - ry);
+    if rw == 0 || rh == 0 {
+        return Err("游戏窗口区域无效".into());
+    }
+    Ok(image::imageops::crop_imm(&full, rx, ry, rw, rh).to_image())
+}
+
+#[cfg(not(feature = "capture"))]
+pub fn capture_game_window() -> Result<image::RgbaImage, String> {
+    Err("当前构建未包含截图捕获（需要 --features voice-vision）".into())
+}
+
+#[cfg(feature = "capture")]
+pub fn capture_minimap_summary(config: &VisionConfig) -> Result<Option<String>, String> {
+    let img = capture_game_window()?;
     let crop = crop_roi(&img, config.minimap_roi)
         .ok_or_else(|| "小地图 ROI 裁剪失败（检查 minimap_roi 配置）".to_string())?;
     Ok(Some(analyze_minimap(&crop)))
@@ -148,15 +402,23 @@ pub fn capture_minimap_summary(_config: &VisionConfig) -> Result<Option<String>,
     Err("当前构建未包含截图捕获（需要 --features voice-vision）".into())
 }
 
-/// 提问时调用：按配置截图并返回小地图感知文本；任何失败都降级为 None（不阻塞回答）。
-pub fn capture_and_analyze(config: &VisionConfig) -> Option<String> {
+/// 提问时调用：全屏截图→定位游戏窗口→整窗分析（小地图+记分板装备）返回文本；
+/// 任何失败都降级为 None（不阻塞回答）。图标模板从 icon_cache 目录读/下载。
+pub fn capture_and_analyze(
+    config: &VisionConfig,
+    own_team: Option<&str>,
+    icon_cache: &Path,
+) -> Option<String> {
     if !config.enabled || !config.capture_on_question {
         return None;
     }
-    match capture_minimap_summary(config) {
-        Ok(v) => v,
+    match capture_game_window() {
+        Ok(img) => {
+            let templates = load_item_templates(CORE_ITEMS, icon_cache);
+            Some(analyze_full_window(&img, config, own_team, &templates))
+        }
         Err(e) => {
-            eprintln!("[vision] 截图失败，已跳过视觉信息: {e}");
+            eprintln!("[vision] 全屏截图失败，已跳过视觉信息: {e}");
             None
         }
     }
@@ -197,6 +459,54 @@ mod tests {
         // 纯灰图无活动。
         let gray = RgbaImage::from_pixel(60, 60, Rgba([80, 80, 80, 255]));
         assert!(analyze_minimap(&gray).contains("未检测到"), "{}", analyze_minimap(&gray));
+    }
+
+    #[test]
+    fn scoreboard_icon_matching_detects_pasted_templates() {
+        // 造两个纹理完全不同的合成图标模板。
+        let make_icon = |seed: u32| -> RgbaImage {
+            let mut img = RgbaImage::new(48, 48);
+            for y in 0..48 {
+                for x in 0..48 {
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgba([
+                            ((x * 7 + seed * 13) % 256) as u8,
+                            ((y * 5 + seed * 29) % 256) as u8,
+                            ((x * 3 + y * 11 + seed * 7) % 256) as u8,
+                            255,
+                        ]),
+                    );
+                }
+            }
+            img
+        };
+        let templates = vec![
+            IconTemplate::from_image("bfury", &make_icon(1)),
+            IconTemplate::from_image("blink", &make_icon(2)),
+        ];
+        let cfg = VisionConfig { enabled: true, ..Default::default() };
+        let mut full = RgbaImage::from_pixel(960, 540, Rgba([40, 40, 40, 255]));
+        // 按几何把图标贴到第 7 排（敌方行，own_team=radiant 时查 5..10）第 2、3 格。
+        for (col, seed) in [(2usize, 1u32), (3usize, 2u32)] {
+            let (x, y, w, h) = scoreboard_cell_rect(960, 540, &cfg, 7, col).unwrap();
+            let icon = make_icon(seed);
+            let resized = image::imageops::resize(&icon, w, h, image::imageops::FilterType::Triangle);
+            for yy in 0..h {
+                for xx in 0..w {
+                    full.put_pixel(x + xx, y + yy, *resized.get_pixel(xx, yy));
+                }
+            }
+        }
+        let hits = detect_scoreboard_items(&full, &cfg, Some("radiant"), &templates);
+        let names: Vec<&str> = hits.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert!(names.contains(&"bfury"), "hits={hits:?}");
+        assert!(names.contains(&"blink"), "hits={hits:?}");
+        assert!(hits.iter().all(|(row, _, _)| *row == 7));
+        // 整窗分析应包含小地图行与记分板行。
+        let summary = analyze_full_window(&full, &cfg, Some("radiant"), &templates);
+        assert!(summary.contains("记分板"), "{summary}");
     }
 
     #[test]

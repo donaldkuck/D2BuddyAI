@@ -139,6 +139,7 @@ struct Args {
     voice_listen: bool,
     voice_kws_test: Option<PathBuf>,
     vision_test: bool,
+    vision_save: Option<PathBuf>,
     wake_word: Option<String>,
     game_mode: Option<String>,
     with_gsi: bool,
@@ -188,6 +189,9 @@ fn parse_args() -> Result<Args> {
                 args.voice_kws_test = Some(PathBuf::from(it.next().context("--voice-kws-test needs a wav path")?));
             }
             "--vision-test" => args.vision_test = true,
+            "--vision-save" => {
+                args.vision_save = Some(PathBuf::from(it.next().context("--vision-save needs a png path")?));
+            }
             "--wake-word" => {
                 args.wake_word = Some(it.next().context("--wake-word needs a phrase (e.g. \"hey buddy\")")?);
             }
@@ -994,6 +998,10 @@ impl GameContext {
         build_bp_chat_prompt(snap, store, &ally, &enemy, &banned, &self.effective_mode(), question)
     }
 
+    fn player_team(&self) -> Option<String> {
+        self.latest.as_ref().and_then(|s| s.player_team.clone())
+    }
+
     fn summary(&self, store: &MetaStore) -> Option<String> {
         self.latest.as_ref().map(|s| {
             let hero = s.hero_name.as_deref().and_then(|n| store.hero(n));
@@ -1207,7 +1215,11 @@ async fn run_voice_listen(
                     } else {
                         // 玩家提问时主动截图取小地图信息（仅本地分析转文本，失败自动降级）。
                         let base_summary = game_ctx.summary(store);
-                        let vision_text = d2buddy_vision::capture_and_analyze(&config.vision);
+                        let vision_text = d2buddy_vision::capture_and_analyze(
+                            &config.vision,
+                            game_ctx.player_team().as_deref(),
+                            Path::new("models/item-icons"),
+                        );
                         if let Some(v) = &vision_text {
                             println!("[vision] 截图感知: {v}");
                         }
@@ -1490,12 +1502,26 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
         }
 
         if args.vision_test {
-            let mut vc = config.vision.clone();
-            vc.enabled = true;
-            vc.capture_on_question = true;
-            match d2buddy_vision::capture_minimap_summary(&vc) {
-                Ok(Some(s)) => println!("[vision-test] {s}"),
-                Ok(None) => println!("[vision-test] 已截图但 ROI 内无分析结果（检查 minimap_roi 配置）"),
+            // 全屏截图 -> 裁剪游戏窗口 -> 整窗分析（小地图+记分板装备）。
+            // --vision-save 可把游戏窗口截图存盘用于校准 ROI/记分板几何（仅测试模式）。
+            match d2buddy_vision::capture_game_window() {
+                Ok(img) => {
+                    if let Some(p) = &args.vision_save {
+                        match img.save(p) {
+                            Ok(()) => println!("[vision-test] 游戏窗口截图已保存: {}", p.display()),
+                            Err(e) => println!("[vision-test] 保存截图失败: {e}"),
+                        }
+                    }
+                    let templates = d2buddy_vision::load_item_templates(
+                        d2buddy_vision::CORE_ITEMS,
+                        Path::new("models/item-icons"),
+                    );
+                    // 自测模式无 GSI 上下文：own_team=None 时扫描全部 10 行。
+                    println!(
+                        "[vision-test] {}",
+                        d2buddy_vision::analyze_full_window(&img, &config.vision, None, &templates)
+                    );
+                }
                 Err(e) => println!("[vision-test] 失败: {e}"),
             }
             return Ok(());

@@ -50,10 +50,15 @@ ptt_hotkey = "Mouse4"
 barge_in_enabled = true         # 允许玩家随时开口或按键打断 AI 当前播报
 
 [vision]
-# 截图感知：`--voice-listen` 提问时自动抓游戏窗口小地图区域做本地 CV（需构建时带
-# --features voice-vision，且宿主 App 需系统“屏幕录制”权限；截图不上传、只转文本）。
+# 截图感知：`--voice-listen` 提问时自动全屏截图并裁剪到游戏窗口做本地 CV
+# （小地图 + 记分板敌方装备图标模板匹配；需构建时带 --features voice-vision，
+# 且宿主 App 需系统“屏幕录制”权限；截图不上传、只转文本，窗口外桌面内容不进分析）。
 enabled = false
 capture_on_question = true
 # 小地图 ROI 相对窗口坐标 [x, y, w, h]（默认按 16:9 全屏估计，分辨率/UI 缩放不同请用 --vision-test 校准）
 minimap_roi = [0.0, 0.735, 0.133, 0.265]
+# 记分板(按住 Tab 时)面板 ROI 与装备图标列几何（估计值，用 --vision-test --vision-save 存图校准）
+scoreboard_roi = [0.27, 0.04, 0.46, 0.44]
+scoreboard_item_x0 = 0.50
+scoreboard_item_dx = 0.052
 minimap_interval_sec = 4

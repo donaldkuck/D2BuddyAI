@@ -8,10 +8,11 @@ description = "Optional local screen-perception plugin: on-question screenshot -
 [features]
 default = []
 vision = ["capture"]
-capture = ["dep:xcap"]
+capture = ["dep:xcap", "dep:reqwest"]
 
 [dependencies]
 image = "0.25"
 serde.workspace = true
 
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
 xcap = { version = "0.3", optional = true }
