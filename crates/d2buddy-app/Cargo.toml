@@ -1,0 +1,26 @@
+[package]
+name = "d2buddy-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "D2Buddy AI main binary: tray/console host wiring GSI -> core -> (mock) LLM coach"
+
+[[bin]]
+name = "d2buddy-ai"
+path = "src/main.rs"
+
+[features]
+# --features voice-local 时才编译本地离线语音 POC（拉起 sherpa-onnx + cpal）
+voice-local = ["d2buddy-voice/local"]
+
+[dependencies]
+anyhow.workspace = true
+d2buddy-core = { path = "../d2buddy-core" }
+d2buddy-gsi = { path = "../d2buddy-gsi" }
+d2buddy-llm = { path = "../d2buddy-llm" }
+d2buddy-meta = { path = "../d2buddy-meta" }
+d2buddy-vision = { path = "../d2buddy-vision" }
+d2buddy-voice = { path = "../d2buddy-voice" }
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true

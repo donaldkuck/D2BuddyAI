@@ -1,0 +1,11 @@
+[package]
+name = "d2buddy-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Latest-patch-only Dota 2 meta knowledge base (in-memory HashMap lookups)"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

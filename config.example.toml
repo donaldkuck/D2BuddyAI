@@ -1,0 +1,47 @@
+# D2Buddy AI 配置模板 —— 复制为 config.toml 后按需修改。
+# 工作区根目录已提供 data/meta_current.json（Phase 1 示例数据，正式数据由
+# sync_meta.py 流水线在 Sprint 0 定版后替换）。
+
+# GSI 本地监听端口（对应 gamestate_integration_d2buddy.cfg 里的 uri 端口）
+gsi_port = 3000
+
+# 最新版本知识库文件路径（相对路径以启动时的工作目录为基准）
+meta_path = "data/meta_current.json"
+
+[llm]
+# Phase 1 文本 LLM（二选一）:
+# - "mock" = 本地确定性回显（调试全链路，无需网络/Key）
+# - "http" = OpenAI 兼容的 /chat/completions 接口，换供应商只改下面三行：
+#     DeepSeek: base_url="https://api.deepseek.com"  model="deepseek-chat"  api_key_env="DEEPSEEK_API_KEY"
+#     OpenAI:   base_url="https://api.openai.com/v1" model="gpt-4o-mini"   api_key_env="OPENAI_API_KEY"
+#     本地Ollama: base_url="http://127.0.0.1:11434/v1" model="llama3.1"    api_key_env=""（留空=免鉴权）
+#   Key 只从环境变量读，如终端里先执行: export DEEPSEEK_API_KEY=sk-...
+#   环境变量缺失时程序会警告并回退到 Mock，不会静默失败。
+provider = "mock"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+timeout_secs = 60
+
+[voice]
+enabled = true
+# 触发模式可选: "open_mic_vad" (纯自由麦) | "wake_word" (唤醒词+连续对话) | "push_to_talk" (按键说话)
+trigger_mode = "open_mic_vad"
+# 语音引擎可选: "realtime_ws" (原生全双工流式) | "pipeline" (STT + LLM + TTS)
+provider = "realtime_ws"
+
+# 自由麦与唤醒词参数
+vad_threshold = 0.65            # 人声检测灵敏度 (0.0 ~ 1.0)
+preroll_buffer_ms = 1500        # 触发前保留的预缓冲毫秒数，防止吞字
+wake_word = "小布丁"             # trigger_mode = "wake_word" 时生效（拼音建模，见 docs）
+followup_window_sec = 18        # 唤醒后免重复唤醒的连续对话窗口时长
+require_headphone_check = true  # 开放麦模式下检测外放设备并提醒佩戴耳机
+
+# 按键说话参数 (trigger_mode = "push_to_talk" 时生效)
+ptt_hotkey = "Mouse4"
+barge_in_enabled = true         # 允许玩家随时开口或按键打断 AI 当前播报
+
+[vision]
+# Phase 3 才实现；现在仅保留配置开关
+enabled = false
+minimap_interval_sec = 4

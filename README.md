@@ -1,0 +1,168 @@
+# D2Buddy AI
+
+跨平台（Windows / macOS / Linux）Dota 2 AI 决策伴侣。当前为 **Phase 1** 实现：
+GSI 数据采集 → 状态差分 → 防刷屏触发 → 最新版本知识库摘要 → 文本教练输出。
+
+设计文档见 [`d2buddy_ai.md`](./d2buddy_ai.md)。合规边界：仅被动接收官方
+GSI 接口推送，不注入游戏进程、不读内存、不自动操作键鼠。
+
+## 快速开始
+
+```bash
+# 1) 无 Dota 环境冒烟测试：回放合成 GSI 帧，验证全链路
+cargo run -p d2buddy-app -- --demo
+
+# 2) 单元测试（24 个：解析/差分/冷却/白名单/配置/HTTP LLM 对拍假服务器）
+cargo test --workspace
+
+# 3) 知识库一致性校验（白名单）
+python3 scripts/sync_meta.py
+
+# 4) 接真实 Dota 2：启动监听并把 cfg 装进游戏配置目录
+cargo run -p d2buddy-app -- --print-gsi-cfg    # 先看 cfg 内容
+cargo run -p d2buddy-app -- --install-gsi-cfg  # 自动写入探测到的 Dota cfg 目录
+cargo run -p d2buddy-app                       # 重启 Dota 2 后开始接收推送
+```
+
+可选参数：`--config PATH`（默认自动找 `config.toml`，其次 `config.example.toml`）、
+`--meta PATH`、`--port N`、`--verbose-snapshots`（逐帧打印局势摘要）。
+
+也可以手动安装：把 [`examples/gamestate_integration_d2buddy.cfg`](./examples/gamestate_integration_d2buddy.cfg)
+拷到 Dota 2 的 `game/dota/cfg/` 目录下（文件名保持不变），重启游戏即可。
+
+## 接入真实文本 LLM（OpenAI 兼容接口）
+
+已实现 `HttpLlm`：POST `{base_url}/chat/completions`，支持非流式与 SSE 流式
+（界面逐字打印，语音流水线可直接拿增量）。换供应商只改 `config.toml` 的 `[llm]`：
+
+```bash
+export DEEPSEEK_API_KEY=sk-xxxx      # Key 只放环境变量，不要写进配置文件
+```
+
+```toml
+[llm]
+provider = "http"
+base_url = "https://api.deepseek.com"   # OpenAI: https://api.openai.com/v1；Ollama: http://127.0.0.1:11434/v1
+model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"        # 本地 Ollama 留空 "" = 免鉴权
+timeout_secs = 60
+```
+
+环境变量缺失/配置不可用时程序会打印警告并回退到 Mock，不会静默失败；
+连接级失败自动重试一次。完整字段说明见 [`config.example.toml`](./config.example.toml)。
+注意：`config.toml` 程序会自动优先于 `config.example.toml` 加载（且已被 `.gitignore` 排除）。
+
+## 工程结构
+
+| Crate | 职责 | Phase 1 状态 |
+| :--- | :--- | :--- |
+| `d2buddy-gsi` | axum 本地 HTTP 接收官方 GSI 推送；cfg 生成/安装探测 | ✅ 已实现（字段按公开规范，真实样本待复核） |
+| `d2buddy-meta` | `meta_current.json` 全量加载、内存查询、装备白名单校验 | ✅ 已实现（示例数据：3 英雄/23 装备） |
+| `d2buddy-core` | 快照差分（`GameEvent`）、分组冷却+全局间隔过滤、局势摘要压缩 | ✅ 已实现（含单测） |
+| `d2buddy-llm` | 文本 LLM trait（整段+chat 双消息+流式）、带白名单约束的 Prompt、OpenAI 兼容 HTTP 实现、Mock/未配置实现 | ✅ 已实现（DeepSeek 真实 Key 端到端验证通过，见下） |
+| `d2buddy-voice` | 全双工语音配置契约（三种触发模式）+ 本地离线管线（feature `local`：Silero VAD / SenseVoice ASR / Melo+Kokoro TTS / cpal I/O） | ✅ 离线 POC 已跑通（见下「本地离线语音 POC」）；唤醒词/回声消除未做 |
+| `d2buddy-vision` | 局部截屏感知配置契约 | 🗂 配置已落定，实现 Phase 3 |
+| `d2buddy-app` | 主程序：GSI → core → LLM 文本输出；`--demo` 回放模式 | ✅ 控制台版；GUI Phase 2 |
+
+## Phase 1 已完成 vs 未完成
+
+已完成并验证：
+
+- Cargo Workspace 七 crate 骨架可编译，全部单测通过。
+- GSI HTTP 监听实测：curl 模拟两帧推送能正确识别升级事件并输出教练文本
+  （首帧只建基准，后续帧才差分）。
+- 事件表核心规则落地：BP 选人变更无冷却、对线同类冷却 90s、
+  阵亡冷却 120s、全局最小间隔 25s；比赛结束帧只出一条赛后复盘。
+- 装备名归一化：GSI 的 `item_bfury` 自动转为白名单中的 `bfury`，
+  且核心装备成型会标记 `★核心装备成型`。
+- 文本 LLM 已接真实实现：`HttpLlm`（OpenAI 兼容 `/chat/completions`，
+  system/user 双消息、白名单约束、SSE 流式输出、连接失败重试一次、
+  Key 只从环境变量读）。已先用本地假 LLM 服务器做端到端验证，
+  并于 2026-12-11 用 DeepSeek 真实 Key 跑通完整 demo：9 个事件全部
+  流式返回合理的教练建议（含正确引用补丁变更与核心出装节奏）。
+  工作区根目录的 `config.toml` 已配好 DeepSeek（Key 从环境变量注入，
+  文件本身不含 Key 且已被 gitignore），启动前执行
+  `export DEEPSEEK_API_KEY="$(cat ~/deepseek.key)"` 即可。
+
+## 本地离线语音 POC（feature `voice-local`，2026-12-11 实测）
+
+全部本地推理，不调云端语音接口。模型用 `bash scripts/download_local_models.sh`
+拉到 `models/`（约 750 MB，已 gitignore）：SenseVoice int8（242 MB）、
+Kokoro int8（211 MB）、MeloTTS（196 MB）、Piper 中文（79 MB）、中英 KWS 模型（36+19 MB）、Silero VAD（0.6 MB）、
+sherpa-onnx 静态库归档（22 MB，构建时需要，见下）。
+Piper 后端运行时还需系统 `espeak-ng` 做中文音素化（macOS：`brew install espeak-ng`）。
+
+```bash
+bash scripts/download_local_models.sh
+export SHERPA_ONNX_ARCHIVE_DIR="$PWD/models/_archive"   # 构建脚本自下载在 SOCKS 代理环境会失败，预下载后指过去
+export DEEPSEEK_API_KEY="$(cat ~/deepseek.key)"          # 仅 --voice-chat/--voice-mic 需要
+cargo build --release -p d2buddy-app --features voice-local
+
+./target/release/d2buddy-ai --voice-tts "敌法师前期先出狂战。"        # 离线合成
+./target/release/d2buddy-ai --voice-asr some.wav                      # 离线转写（含 VAD 分句）
+./target/release/d2buddy-ai --voice-chat question.wav --output-wav answer.wav
+./target/release/d2buddy-ai --voice-mic --voice-mic-seconds 6         # 定长录音一轮对话（需终端麦克风权限，见下）
+./target/release/d2buddy-ai --voice-listen                            # 连续聆听：VAD 分句提问，播放中开口打断（需耳机）
+./target/release/d2buddy-ai --voice-listen --with-gsi                 # + 对局事件主动语音提醒（升级/核心装/阵亡/赛后）
+# 唤醒词模式：把 config 的 voice.trigger_mode 改为 "wake_word"（默认词「小布丁」，窗口 18s）；离线验证: --voice-kws-test FILE.wav
+# TTS 后端自动选择：要播放时 Piper@0.8（快+咬字准）；只存文件时 Kokoro@1.0（最清晰）
+# 显式指定: --tts-backend kokoro|melo|piper    语速标定复测: ./d2buddy-ai --voice-bench
+```
+
+实测数据（Apple M4 Max，release 构建）：
+
+| 环节 | 结果 |
+| :--- | :--- |
+| ASR（SenseVoice） | RTF 0.05，5 秒语音转写约 0.24 秒；模型自带中文样本识别正确 |
+| LLM（DeepSeek 流式） | 首 token 0.4~1.1 秒，短回答约 34 token / 112 token·秒⁻¹ |
+| TTS 语速标定（`--voice-bench`，6 句教练话术回转字错误率 CER） | Piper：1.0→0.250 / 0.9→0.228 / **0.8→0.215**（4.38 字/s，RTF 0.04）/ 0.7→0.244。Kokoro：1.0→0.072~0.096（3.97 字/s）/ 1.1→0.103（4.27 字/s）/ 1.2→0.134（4.64 字/s）/ 1.3→0.099（5.33 字/s），放慢到 0.9/0.8 反升。Melo：各语速 0.19~0.37 且两次运行波动大（VITS 随机噪声导致咬字不稳定，真人试听亦反馈“合成语音不清楚”），不再作默认 |
+| 定版默认 | 默认 **Kokoro@1.15**（2026-12-13 真人反馈“声音清楚了、语速可再快一点”后按标定上调：约 4.4 字/s 的自然对话语速，错误率与 1.1/1.3 同档）。语速已写死，用户无需调 |
+| 流式播放（已实现） | `StreamingPlayer` 独立播放线程：小句合成完即入队边播边合成下一句，`--playback-sink null` 可无声测时序；队列带 generation 打断机制（`interrupt()` 清空+作废在途块，状态机有单测）、欠载统计与预缓冲（Kokoro 流式加 2 秒预缓冲）。小句切分上限 12 字（无标点长句强制切、标点优先），提问 prompt 要求第一句不超过 12 字先给结论，压低首音延迟；破折号等装饰标点在合成前换成逗号（ Kokoro 词典 OOV）。**声道填充修复（真人试听确认）**：回调必须按帧把单声道样本复制到每个声道（`fill_channels`），逐槽位顺序填充会把信号拆成两路半速错位声道、听起来糊；合成输出另做峰值归一化到 0.85（Kokoro 原峰值仅 0.35、偏小声）。已知限制：Kokoro 合成 RTF≈1.0，长回答边合边播仍可能断流（短句场景可接受）；双 worker 并行合成已实测无加速（内存带宽瓶颈，`synthesize_clauses_parallel` 保留备查）。根治方向为给 Kokoro 走 CoreML 执行提供商（当前预编译静态库未带 CoreML EP）。触发打断的连续麦克风聆听为下一步 |
+
+`poc-samples/` 里有同一句话的三个后端样本（`kokoro.wav` / `melo.wav` / `piper.wav`）
+和语速梯度样本（`speed-0.8/1.0/1.2.wav`，Kokoro），可直接播放对比清晰度与语速。
+Piper 接入的关键坑（已解决）：sherpa-onnx v2 移除了内置 espeak 前端，必须用
+系统 `espeak-ng -v cmn --ipa=3` 传参调用并去掉零宽连接符与换行——用 stdin
+无结尾换行喂入会多出一段语言标记音素污染合成尾部（见 `phonemize_espeak` 注释）。
+
+**麦克风路径已验证可达**：`--voice-mic` 的录音代码为 cpal 定长录音→16k
+重采样→VAD→ASR。首次在代理环境运行时卡在 macOS 麦克风权限环节（进程
+阻塞 5 分钟）；给宿主 App（Paseo）授予系统设置→隐私与安全性→麦克风
+权限后，3 秒静音录音可正常完成并识别为无人声跳过。
+
+**连续聆听模式（`--voice-listen`，已实现初版）**：常驻麦克风流在阻塞线程里
+过 Silero VAD 持续分句（阈值封顶 0.5、停顿切句 0.9s 防思考停顿切半句、开口需连续检测 3 窗约 96ms 防咔哒声
+误报、语句段前后补 300/150ms 留白防切字、转写后做 Dota 术语纠错如
+甲推→假腿/分身府→分身斧），主循环在「聆听/回答中」两态并发：
+完整语句段转写后成为问题并回答；回答播放中检测到新开口立即打断当前播报
+（播放队列 generation 作废 + 编排停后续合成），被打断的整句转写后作为下一问。
+已验证静音空转（15 秒心跳、无误触发）
+和定长录音回归；真人开口一轮（提问→回答→开口打断→答新问题）待本机
+试话验证。**唤醒词模式**（`trigger_mode="wake_word"`）：Zipformer KWS（3.3M，拼音建模；纯英文唤醒词如 `hey buddy` 经 `--wake-word` 指定时自动改用 Gigaspeech 英文包 BPE 模型，两套均已用合成音频验证命中）
+命中默认词「小布丁」后进入 18 秒对话窗口（有活动自动刷新），窗口外语句不转写不响应，超时自动休眠；纯唤醒词单句只开窗不回答。已用合成音频验证两处命中、静音空转无误唤醒。**建议戴耳机**：扬声器外放时 AEC 大幅抑制自触发但仍可能误触发，
+加 `--with-gsi` 后还会并行接收 GSI 事件流（经核心状态机+冷却过滤）：
+关键事件触发主动提醒（回答中则排队、赛后走复盘 prompt），玩家提问自动带入当前局势摘要——已用 curl 模拟 GSI 帧验证事件→提醒→播报全链；真实对局验证待做。
+**回声消除已实现**（Sonora 纯 Rust AEC3）：播放回调把实际播出样本同步写入回采缓冲，泵送线程取走重采样到 16k 与麦克风音频一起过 AEC 再进 VAD；合成测试（已知 120ms 延迟回声）ERLE 48dB、谐波近端语音保留约一半能量。流式播放后端若切 Piper，运行时需系统 `espeak-ng`
+（`brew install espeak-ng`，正式分发时需一并打包）。
+
+未完成（按设计文档排期）：
+
+- Phase 2：全双工云端语音引擎选型（豆包/OpenAI Realtime/Gemini Live）与本地离线的取舍、唤醒词误报率调优、AEC 延迟估计/双讲调优、说完即答的端点检测调优、三端 GSI cfg 自动探测完善、托盘/GUI。
+- Phase 3：小地图/敌方装备视觉识别。
+- 神符/肉山窗口提醒：meta 常量已就位，时钟窗口触发待实现。
+
+## 未决事项（Sprint 0，需先定再实现对应模块）
+
+1. **真实 GSI 样本**：抓一局 BP+对局的原始推送替换合成样本，
+   复核 `draft` 结构（当前按原始 JSON 指纹检测变更）与各字段位置。
+2. **知识库数据源与分发**：`sync_meta.py` 的统计来源（OpenDota 等）、
+   `manifest.json` 结构与下载地址、由谁托管/何时跑提炼流水线。
+3. ~~文本 LLM 供应商~~（已解决：OpenAI 兼容 HTTP 实现，换供应商只改配置，
+   见上文「接入真实文本 LLM」）；**实时语音引擎选型仍待定**（豆包全双工 /
+   OpenAI Realtime / Gemini Live / 本地 sherpa 流水线），含中文 Dota 热词效果、
+   延迟与单局成本，待第 4 项 POC 后决定。
+4. ~~本地离线语音 POC~~（已完成：SenseVoice+Melo/Kokoro 的速度/清晰度数据见上文；
+   麦克风路径待本机终端验证权限）；**剩余**：唤醒词引擎、回声消除、
+   鼠标侧键全局监听跨平台可行性、流式边合成边播放与打断。
+5. **事件优先级**：同一帧多个事件时当前按差分顺序取首个通过冷却的事件，
+   后续可改为按重要性排序（阵亡 > 赛后 > 核心装 > 选人 > 升级）。

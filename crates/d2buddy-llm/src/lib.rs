@@ -1,0 +1,536 @@
+//! d2buddy-llm: 文本 LLM 推理（赛后深度复盘、离线补丁摘要提炼、降级兼容流水线）。
+//!
+//! Phase 1 起提供真实实现：`HttpLlm` 对接 **OpenAI 兼容**的
+//! `POST {base_url}/chat/completions` 接口，一个实现通吃 OpenAI、
+//! DeepSeek、通义千问兼容模式、本地 Ollama/vLLM——切换供应商只改配置
+//! （`base_url` / `model` / `api_key_env`），API Key 只从环境变量读取，
+//! 不写进配置文件。
+//!
+//! 接口分两层：
+//! - `complete(prompt)`：整段字符串补全（调试/Mock 兼容路径）；
+//! - `complete_chat(ChatPrompt)`：system/user 双消息（真实供应商路径）；
+//! - `complete_chat_stream(prompt, tx)`：SSE 流式增量回调，语音流水线
+//!   （ASR->LLM->TTS）靠它实现「边生成边播」。默认实现退化为非流式整段。
+//!
+//! 实时全双工语音走 `d2buddy-voice` 的 WebSocket 引擎，与本 crate 的文本
+//! 接口互不耦合：语音会话的上下文由 `d2buddy-core::summarize` 产出后注入。
+
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use d2buddy_core::GameSnapshot;
+use d2buddy_meta::{HeroMeta, MetaStore};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// 一次 chat 调用的双消息结构：system 装静态约束（白名单/打法规则），
+/// user 装动态局势。比一整条字符串拼接更省 token、约束更稳。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatPrompt {
+    pub system: String,
+    pub user: String,
+}
+
+impl ChatPrompt {
+    pub fn user_only(user: impl Into<String>) -> Self {
+        Self { system: String::new(), user: user.into() }
+    }
+
+    /// 拼回单条字符串（Mock 解析与调试日志兼容路径）。
+    pub fn to_flat_string(&self) -> String {
+        if self.system.is_empty() {
+            self.user.clone()
+        } else {
+            format!("{}\n{}", self.system, self.user)
+        }
+    }
+}
+
+/// 文本补全的统一接口。真实实现将对接具体供应商的 HTTP API。
+#[async_trait]
+pub trait TextLlm: Send + Sync {
+    async fn complete(&self, prompt: &str) -> Result<String>;
+
+    /// 双消息补全。默认实现：拼接后转发到 `complete`（Mock 等旧实现自动兼容）。
+    async fn complete_chat(&self, prompt: &ChatPrompt) -> Result<String> {
+        self.complete(&prompt.to_flat_string()).await
+    }
+
+    /// 流式补全：把增量文本逐段发到 `tx`，函数返回值为拼接后的全文。
+    /// 默认实现退化为「整段生成后一次发出」。
+    async fn complete_stream(&self, prompt: &str, tx: mpsc::Sender<String>) -> Result<String> {
+        let out = self.complete(prompt).await?;
+        let _ = tx.send(out.clone()).await;
+        Ok(out)
+    }
+
+    /// 双消息流式补全（真实供应商路径）。默认实现退化为 `complete_chat` 整段。
+    async fn complete_chat_stream(
+        &self,
+        prompt: &ChatPrompt,
+        tx: mpsc::Sender<String>,
+    ) -> Result<String> {
+        let out = self.complete_chat(prompt).await?;
+        let _ = tx.send(out.clone()).await;
+        Ok(out)
+    }
+}
+
+/// 未配置真实供应商时的占位实现：明确报错而非静默返回假数据，
+/// 避免调试时把"未配置"误认为模型输出。
+pub struct UnconfiguredLlm;
+
+#[async_trait]
+impl TextLlm for UnconfiguredLlm {
+    async fn complete(&self, _prompt: &str) -> Result<String> {
+        bail!("文本 LLM 未配置（provider 不是 mock 也不是 http，或 http 的环境变量缺失）")
+    }
+}
+
+/// 确定性 Mock：不联网、零延迟，把局势摘要回显为教练提示，便于 Phase 1 调试。
+pub struct MockLlm;
+
+#[async_trait]
+impl TextLlm for MockLlm {
+    async fn complete(&self, prompt: &str) -> Result<String> {
+        let summary = prompt
+            .lines()
+            .find(|l| l.starts_with("局势摘要:"))
+            .map(|l| l.trim_start_matches("局势摘要:").trim())
+            .unwrap_or("(无摘要)");
+        let whitelist_count = prompt
+            .lines()
+            .find(|l| l.starts_with("有效装备白名单:"))
+            .map(|l| {
+                let list = l.trim_start_matches("有效装备白名单:").trim();
+                if list.is_empty() { 0 } else { list.matches(',').count() + 1 }
+            })
+            .unwrap_or(0);
+        Ok(format!(
+            "【Mock教练】已结合当前局势（{summary}）：狂战/核心装成型前以发育避战为主，成型后再找节奏点推进。\
+             可用装备白名单 {whitelist_count} 件已校验，无幻觉装备推荐。"
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HttpLlm：OpenAI 兼容 chat/completions 客户端
+// ---------------------------------------------------------------------------
+
+/// HTTP LLM 配置。`api_key` 由构造时从 `api_key_env` 指向的环境变量解析，
+/// 不进入配置文件、也不被序列化打印。
+#[derive(Debug, Clone)]
+pub struct HttpLlmConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub timeout_secs: u64,
+    pub temperature: f32,
+}
+
+impl HttpLlmConfig {
+    /// 从配置层参数构造：`api_key_env` 给出环境变量名（如 `DEEPSEEK_API_KEY`）；
+    /// 给了名字但环境变量缺失/为空则报错（本地 Ollama 场景给 None 表示免鉴权）。
+    pub fn from_env(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key_env: Option<&str>,
+    ) -> Result<Self> {
+        let api_key = match api_key_env {
+            None => None,
+            Some(name) => {
+                let value = std::env::var(name)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .with_context(|| {
+                        format!("环境变量 {name} 未设置（需要该供应商的 API Key）")
+                    })?;
+                Some(value)
+            }
+        };
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            api_key,
+            timeout_secs: 60,
+            temperature: 0.3,
+        })
+    }
+}
+
+pub struct HttpLlm {
+    config: HttpLlmConfig,
+    client: reqwest::Client,
+}
+
+impl HttpLlm {
+    pub fn new(config: HttpLlmConfig) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+            .user_agent("d2buddy-ai/0.1")
+            .build()
+            .context("build HTTP client")?;
+        Ok(Self { config, client })
+    }
+
+    pub fn config(&self) -> &HttpLlmConfig {
+        &self.config
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'))
+    }
+
+    fn request_body(&self, prompt: &ChatPrompt, stream: bool) -> serde_json::Value {
+        let mut messages = Vec::new();
+        if !prompt.system.is_empty() {
+            messages.push(serde_json::json!({"role": "system", "content": prompt.system}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": prompt.user}));
+        serde_json::json!({
+            "model": self.config.model,
+            "messages": messages,
+            "stream": stream,
+            "temperature": self.config.temperature,
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.config.api_key {
+            Some(key) => req.bearer_auth(key),
+            None => req,
+        }
+    }
+
+    /// 发送 POST 并在连接级失败时递增退避重试（200ms → 800ms）。
+    /// 典型场景：连接池复用了已被服务端关闭的空闲连接（HTTP/1.0 服务器常见），
+    /// 或代理/TLS 握手瞬断（实测 DeepSeek 流式时出现过 TLS EOF）。
+    /// 只对「还没收到响应头」的失败重试，不重试流式中途的错误，避免重复回答。
+    async fn post_with_retry(&self, body: serde_json::Value, stream: bool) -> Result<reqwest::Response> {
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..3 {
+            let send = self.apply_auth(self.client.post(self.endpoint())).json(&body).send().await;
+            match send {
+                Ok(resp) => return Ok(resp),
+                Err(e) if e.is_connect() && attempt < 2 => {
+                    last_err = Some(e.into());
+                    let backoff = if attempt == 0 { 200 } else { 800 };
+                    tokio::time::sleep(Duration::from_millis(backoff)).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| {
+                            format!(
+                                "POST {} ({}model={})",
+                                self.endpoint(),
+                                if stream { "stream, " } else { "" },
+                                self.config.model
+                            )
+                        });
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("POST failed without error")))
+            .with_context(|| format!("POST {} (model={})", self.endpoint(), self.config.model))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    content: String,
+}
+
+/// 解析一行为 SSE `data: {...}` 增量内容。`[DONE]`、空行、注释行返回 None。
+fn parse_sse_delta(line: &str) -> Option<String> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(data).ok()?;
+    v.pointer("/choices/0/delta/content")?.as_str().map(|s| s.to_string())
+}
+
+#[async_trait]
+impl TextLlm for HttpLlm {
+    async fn complete(&self, prompt: &str) -> Result<String> {
+        self.complete_chat(&ChatPrompt::user_only(prompt)).await
+    }
+
+    async fn complete_chat(&self, prompt: &ChatPrompt) -> Result<String> {
+        let resp = self.post_with_retry(self.request_body(prompt, false), false).await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("LLM 接口返回 {status}: {}", truncate(&body, 400));
+        }
+        let parsed: ChatCompletionResponse = resp.json().await.context("parse chat completion response")?;
+        parsed
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message.content)
+            .context("LLM response has no choices")
+    }
+
+    async fn complete_chat_stream(
+        &self,
+        prompt: &ChatPrompt,
+        tx: mpsc::Sender<String>,
+    ) -> Result<String> {
+        let resp = self.post_with_retry(self.request_body(prompt, true), true).await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("LLM 接口返回 {status}: {}", truncate(&body, 400));
+        }
+        let mut stream = resp.bytes_stream();
+        let mut pending = String::new();
+        let mut full = String::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("read LLM stream chunk")?;
+            pending.push_str(&String::from_utf8_lossy(&chunk));
+            // 只处理完整的行；不完整的尾行留到下个 chunk 拼接（网络分包可能切断一行）。
+            let mut rest = pending.clone();
+            loop {
+                let Some(nl) = rest.find('\n') else { break };
+                let line: String = rest.drain(..=nl).collect();
+                if let Some(delta) = parse_sse_delta(line.trim_end()) {
+                    full.push_str(&delta);
+                    if tx.send(delta).await.is_err() {
+                        // 接收方已离开（上层取消/打断），提前终止以免继续烧 token。
+                        bail!("stream consumer closed, aborting LLM stream");
+                    }
+                }
+            }
+            pending = rest;
+        }
+        // 最后一个 chunk 可能没有结尾换行，做一次收尾处理。
+        if let Some(delta) = parse_sse_delta(pending.trim_end()) {
+            full.push_str(&delta);
+            let _ = tx.send(delta).await;
+        }
+        Ok(full)
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars).collect();
+        format!("{cut}…")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt 构建（system/user 双消息）
+// ---------------------------------------------------------------------------
+
+const SYSTEM_RULES: &str = "\
+你是 Dota 2 旁观教练。约束：\
+1) 只输出对玩家当前这一局有帮助的简短建议（口播场景默认一到两句话）；\
+2) 推荐装备只能从给定的当前版本有效装备白名单中选择，禁止推荐已移除/不存在的装备；\
+3) 不确定的信息不要编造；\
+4) 禁止输出任何自动操作/注入游戏的建议。";
+
+/// 构建「主动提醒」类提示词（局中事件触发），注入局势摘要 + 白名单。
+pub fn build_live_chat_prompt(
+    snapshot: &GameSnapshot,
+    hero_meta: Option<&HeroMeta>,
+    store: &MetaStore,
+) -> ChatPrompt {
+    let summary = d2buddy_core::summarize(snapshot, hero_meta);
+    let system = format!(
+        "{SYSTEM_RULES}\n\
+         当前补丁版本: {}\n\
+         有效装备白名单: {}",
+        store.patch_version(),
+        store.data().valid_items.join(", ")
+    );
+    let mut user = format!("局势摘要:{summary}");
+    if let Some(meta) = hero_meta {
+        user.push_str(&format!(
+            "\n该英雄核心出装: {}\n打法要点: {}",
+            meta.item_progression.core.join(", "),
+            meta.playstyle_notes
+        ));
+        if !meta.recent_change.is_empty() {
+            user.push_str(&format!("\n本补丁该英雄变更: {}", meta.recent_change));
+        }
+    }
+    ChatPrompt { system, user }
+}
+
+/// 构建赛后复盘提示词（长文本，Phase 1 先拼装接口，深度报告在 Phase 2 GUI 展示）。
+pub fn build_postgame_chat_prompt(
+    snapshot: &GameSnapshot,
+    hero_meta: Option<&HeroMeta>,
+    store: &MetaStore,
+) -> ChatPrompt {
+    let mut prompt = build_live_chat_prompt(snapshot, hero_meta, store);
+    prompt.user.push_str(
+        "\n请根据最终局势摘要写一份简短赛后复盘：\
+         1) 本局关键转折点；2) 出装时机是否合理；3) 下一局可以改进的一件事。\
+         每点一句话，不要复述装备白名单。",
+    );
+    prompt
+}
+
+/// 旧版单字符串入口（保持兼容：调试输出/Mock 解析路径）。
+pub fn build_live_prompt(
+    snapshot: &GameSnapshot,
+    hero_meta: Option<&HeroMeta>,
+    store: &MetaStore,
+) -> String {
+    build_live_chat_prompt(snapshot, hero_meta, store).to_flat_string()
+}
+
+/// 旧版单字符串入口（保持兼容）。
+pub fn build_postgame_prompt(
+    snapshot: &GameSnapshot,
+    hero_meta: Option<&HeroMeta>,
+    store: &MetaStore,
+) -> String {
+    build_postgame_chat_prompt(snapshot, hero_meta, store).to_flat_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2buddy_meta::MetaStore;
+
+    fn test_store() -> MetaStore {
+        MetaStore::load_from_str(
+            r#"{"patch_version":"7.42a","valid_items":["bfury","manta"],
+                "heroes":{"npc_dota_hero_antimage":{"display_name":"敌法师",
+                "item_progression":{"core":["bfury","manta"]},"playstyle_notes":"先发育"}}}"#,
+        )
+        .unwrap()
+    }
+
+    fn test_snapshot() -> GameSnapshot {
+        let mut snap = GameSnapshot::default();
+        snap.hero_name = Some("npc_dota_hero_antimage".into());
+        snap.hero_level = Some(11);
+        snap.clock_time = Some(720);
+        snap
+    }
+
+    #[tokio::test]
+    async fn mock_llm_returns_suggestion_with_summary() {
+        let store = test_store();
+        let prompt = build_live_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store);
+        assert!(prompt.contains("bfury"), "prompt must carry whitelist: {prompt}");
+        let out = MockLlm.complete(&prompt).await.unwrap();
+        assert!(out.contains("Mock教练"), "output: {out}");
+        // 双消息路径经默认转发同样可用。
+        let chat = build_live_chat_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store);
+        assert!(chat.system.contains("白名单"));
+        assert!(chat.user.contains("局势摘要"));
+        let out2 = MockLlm.complete_chat(&chat).await.unwrap();
+        assert!(out2.contains("Mock教练"));
+    }
+
+    #[tokio::test]
+    async fn mock_stream_sends_one_chunk() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let out = MockLlm.complete_stream("局势摘要:x", tx).await.unwrap();
+        let chunk = rx.recv().await.unwrap();
+        assert_eq!(chunk, out);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_llm_errors() {
+        assert!(UnconfiguredLlm.complete("x").await.is_err());
+        assert!(UnconfiguredLlm.complete_chat(&ChatPrompt::user_only("x")).await.is_err());
+    }
+
+    #[test]
+    fn missing_env_key_is_clear_error() {
+        let err = HttpLlmConfig::from_env(
+            "http://127.0.0.1:9/v1",
+            "test-model",
+            Some("D2BUDDY_TEST_KEY_DEFINITELY_UNSET_X7Q9"),
+        );
+        assert!(err.is_err(), "missing env key must error, got {err:?}");
+        // 不给环境变量名 = 免鉴权模式（本地 Ollama），允许构造。
+        let cfg = HttpLlmConfig::from_env("http://127.0.0.1:11434/v1/", "llama3", None).unwrap();
+        assert_eq!(cfg.base_url, "http://127.0.0.1:11434/v1", "trailing slash trimmed");
+        assert!(cfg.api_key.is_none());
+    }
+
+    #[test]
+    fn sse_delta_parsing() {
+        assert_eq!(
+            parse_sse_delta(r#"data: {"choices":[{"delta":{"content":"狂战"}}]}"#).as_deref(),
+            Some("狂战")
+        );
+        assert_eq!(parse_sse_delta("data: [DONE]"), None);
+        assert_eq!(parse_sse_delta(""), None);
+        assert_eq!(parse_sse_delta(": keep-alive"), None);
+        assert_eq!(parse_sse_delta("data: not-json"), None);
+    }
+
+    /// 本地假 LLM 服务器：按 stream 标志返回普通 JSON 或 SSE，并校验请求体。
+    async fn spawn_fake_llm_server() -> String {
+        use axum::{routing::post, Json, Router};
+        async fn handler(Json(body): Json<serde_json::Value>) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            assert_eq!(body["model"], "fake-model");
+            if body["stream"] == true {
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"先出\"}}]}\n\n\
+                           data: {\"choices\":[{\"delta\":{\"content\":\"狂战再说\"}}]}\n\n\
+                           data: [DONE]\n\n";
+                ([("content-type", "text/event-stream")], sse).into_response()
+            } else {
+                Json(serde_json::json!({
+                    "choices": [{"message": {"content": "完整回答：先狂战"}}]
+                }))
+                .into_response()
+            }
+        }
+        let app = Router::new().route("/v1/chat/completions", post(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn http_llm_nonstream_and_stream_against_local_fake() {
+        let base = spawn_fake_llm_server().await;
+        let llm = HttpLlm::new(HttpLlmConfig {
+            base_url: base,
+            model: "fake-model".into(),
+            api_key: None,
+            timeout_secs: 10,
+            temperature: 0.3,
+        })
+        .unwrap();
+
+        let out = llm.complete_chat(&ChatPrompt::user_only("出什么装?")).await.unwrap();
+        assert_eq!(out, "完整回答：先狂战");
+
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let streamed = llm.complete_chat_stream(&ChatPrompt::user_only("出什么装?"), tx).await.unwrap();
+        assert_eq!(streamed, "先出狂战再说");
+        let mut collected = String::new();
+        while let Ok(tok) = rx.try_recv() {
+            collected.push_str(&tok);
+        }
+        assert_eq!(collected, streamed, "channel tokens must concatenate to the full text");
+    }
+}

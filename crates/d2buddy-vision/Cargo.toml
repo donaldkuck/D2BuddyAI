@@ -1,0 +1,13 @@
+[package]
+name = "d2buddy-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional local screen-perception plugin (Phase 3 stub)"
+
+[features]
+default = []
+vision = []
+
+[dependencies]
+serde.workspace = true

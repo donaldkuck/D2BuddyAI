@@ -1,0 +1,93 @@
+{
+  "patch_version": "7.42a",
+  "updated_at": "2026-12-11T00:00:00Z",
+  "global_constants": {
+    "tormentor_spawn_sec": 900,
+    "bounty_rune_interval_sec": 180,
+    "wisdom_rune_interval_sec": 420
+  },
+  "valid_items": [
+    "black_king_bar",
+    "blink",
+    "bfury",
+    "manta",
+    "abyssal_blade",
+    "butterfly",
+    "skadi",
+    "nullifier",
+    "power_treads",
+    "wraith_band",
+    "battle_fury",
+    "phase_boots",
+    "hood_of_defiance",
+    "vanguard",
+    "blade_mail",
+    "heart_of_tarrasque",
+    "overwhelming_blink",
+    "arcane_blink",
+    "swift_blink",
+    "observer_ward",
+    "sentry_ward",
+    "tango",
+    "healing_salve"
+  ],
+  "heroes": {
+    "npc_dota_hero_antimage": {
+      "display_name": "敌法师",
+      "primary_roles": ["pos_1"],
+      "tier": "T1",
+      "win_rate": 0.524,
+      "recent_change": "前期魔法护盾抗性小幅上调，对线法系劣单更稳",
+      "timing_benchmarks": {
+        "bfury_avg_sec": 870,
+        "manta_avg_sec": 1320
+      },
+      "item_progression": {
+        "early": ["power_treads", "wraith_band"],
+        "core": ["bfury", "manta", "abyssal_blade"],
+        "situational": ["butterfly", "skadi", "nullifier"]
+      },
+      "counters": ["npc_dota_hero_axe", "npc_dota_hero_legion_commander"],
+      "good_against": ["npc_dota_hero_medusa", "npc_dota_hero_storm_spirit"],
+      "playstyle_notes": "狂战成型前避免无意义参团；分身斧出来后进入强势带线牵制期。"
+    },
+    "npc_dota_hero_axe": {
+      "display_name": "斧王",
+      "primary_roles": ["pos_3"],
+      "tier": "T1",
+      "win_rate": 0.518,
+      "recent_change": "反击螺旋触发概率小幅上调，前期对线压制力增强",
+      "timing_benchmarks": {
+        "blink_avg_sec": 720,
+        "blade_mail_avg_sec": 900
+      },
+      "item_progression": {
+        "early": ["vanguard", "phase_boots"],
+        "core": ["blink", "blade_mail", "black_king_bar"],
+        "situational": ["heart_of_tarrasque", "overwhelming_blink"]
+      },
+      "counters": ["npc_dota_hero_antimage"],
+      "good_against": ["npc_dota_hero_crystal_maiden"],
+      "playstyle_notes": "跳刀成型后以先手开团为主，嘲讽留给敌方核心输出位。"
+    },
+    "npc_dota_hero_medusa": {
+      "display_name": "美杜莎",
+      "primary_roles": ["pos_1"],
+      "tier": "T2",
+      "win_rate": 0.502,
+      "recent_change": "法力屏障成长小幅下调，后期仍为版本最强保命核心之一",
+      "timing_benchmarks": {
+        "manta_avg_sec": 1500,
+        "skadi_avg_sec": 2100
+      },
+      "item_progression": {
+        "early": ["power_treads", "wraith_band"],
+        "core": ["manta", "skadi", "butterfly"],
+        "situational": ["black_king_bar", "nullifier"]
+      },
+      "counters": ["npc_dota_hero_antimage"],
+      "good_against": ["npc_dota_hero_axe"],
+      "playstyle_notes": "分身斧前以发育为主，正面团战大招分割战场，不要单独带线过深。"
+    }
+  }
+}

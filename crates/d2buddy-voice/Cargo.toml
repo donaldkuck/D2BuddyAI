@@ -1,0 +1,24 @@
+[package]
+name = "d2buddy-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Realtime full-duplex voice (config) + offline local pipeline (sherpa-onnx, feature `local`)"
+
+[features]
+default = []
+# 本地离线管线：cpal 音频 I/O + sherpa-onnx（SenseVoice ASR / Silero VAD / Kokoro TTS）
+# + sonora（纯 Rust WebRTC AEC3 回声消除）。
+# 默认关闭：开启后首次构建会下载 sherpa-onnx 预编译静态库，体积与耗时都明显增加。
+local = ["dep:sherpa-onnx", "dep:cpal", "dep:sonora"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+
+cpal = { version = "0.15", optional = true }
+sherpa-onnx = { version = "2", optional = true }
+sonora = { version = "0.3", optional = true }
+
+[dev-dependencies]
+toml.workspace = true
