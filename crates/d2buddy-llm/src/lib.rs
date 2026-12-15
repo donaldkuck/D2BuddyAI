@@ -368,6 +368,57 @@ pub fn build_live_chat_prompt(
         if !meta.recent_change.is_empty() {
             user.push_str(&format!("\n本补丁该英雄变更: {}", meta.recent_change));
         }
+        // 官方结构化数据（dotaconstants 生成）：基础属性 + 技能（冷却/大招标记）。
+        if let Some(attrs) = &meta.attributes {
+            user.push_str(&format!(
+                "\n英雄属性: 主属性{} 基础力量{:.0}/敏捷{:.0}/智力{:.0} 攻击{}-{} 护甲{:.0} 移速{} 射程{}",
+                attrs.primary_attr,
+                attrs.strength_base,
+                attrs.agility_base,
+                attrs.intelligence_base,
+                attrs.base_attack_min,
+                attrs.base_attack_max,
+                attrs.base_armor,
+                attrs.move_speed,
+                attrs.attack_range
+            ));
+        }
+        if !meta.abilities.is_empty() {
+            let parts: Vec<String> = meta
+                .abilities
+                .iter()
+                .take(6)
+                .map(|a| {
+                    let cd = a
+                        .cooldowns
+                        .first()
+                        .map(|c| format!("冷却{c}s"))
+                        .unwrap_or_default();
+                    let ult = if a.ultimate { "大招 " } else { "" };
+                    format!("{}{}{}", ult, a.display_name, if cd.is_empty() { cd } else { format!("({cd})") })
+                })
+                .collect();
+            user.push_str(&format!("\n技能: {}", parts.join("、")));
+        }
+    }
+    // 当前已出装备的属性行（内部名保留以便模型对应中文俗称）。
+    let item_lines: Vec<String> = snapshot
+        .items
+        .iter()
+        .take(6)
+        .filter_map(|name| {
+            store.item(name).map(|it| {
+                let attr = if it.attributes.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", it.attributes.iter().take(4).cloned().collect::<Vec<_>>().join("; "))
+                };
+                format!("{}({}){}", it.display_name, name, attr)
+            })
+        })
+        .collect();
+    if !item_lines.is_empty() {
+        user.push_str(&format!("\n当前装备属性: {}", item_lines.join("；")));
     }
     ChatPrompt { system, user }
 }
@@ -413,8 +464,16 @@ mod tests {
     fn test_store() -> MetaStore {
         MetaStore::load_from_str(
             r#"{"patch_version":"7.42a","valid_items":["bfury","manta"],
+                "items":{"bfury":{"display_name":"Battle Fury","cost":3900,
+                        "attributes":["+ 50 Damage","+ 7.5 Health Regeneration"]}},
                 "heroes":{"npc_dota_hero_antimage":{"display_name":"敌法师",
-                "item_progression":{"core":["bfury","manta"]},"playstyle_notes":"先发育"}}}"#,
+                "item_progression":{"core":["bfury","manta"]},"playstyle_notes":"先发育",
+                "attributes":{"primary_attr":"agi","strength_base":21,"agility_base":25,
+                              "intelligence_base":12,"base_attack_min":29,"base_attack_max":33,
+                              "base_armor":2,"move_speed":315,"attack_range":150},
+                "abilities":[{"name":"antimage_mana_void","display_name":"Mana Void",
+                              "ultimate":true,"cooldowns":["100","85","70"],
+                              "mana_costs":["225"],"description":"dmg per mana"}]}}}"#,
         )
         .unwrap()
     }
@@ -424,6 +483,7 @@ mod tests {
         snap.hero_name = Some("npc_dota_hero_antimage".into());
         snap.hero_level = Some(11);
         snap.clock_time = Some(720);
+        snap.items = vec!["bfury".to_string()];
         snap
     }
 
@@ -438,6 +498,11 @@ mod tests {
         let chat = build_live_chat_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store);
         assert!(chat.system.contains("白名单"));
         assert!(chat.user.contains("局势摘要"));
+        // 结构化属性/技能/当前装备属性都应注入 user prompt。
+        assert!(chat.user.contains("主属性agi"), "user: {}", chat.user);
+        assert!(chat.user.contains("Mana Void"), "user: {}", chat.user);
+        assert!(chat.user.contains("Battle Fury"), "user: {}", chat.user);
+        assert!(chat.user.contains("+ 50 Damage"), "user: {}", chat.user);
         let out2 = MockLlm.complete_chat(&chat).await.unwrap();
         assert!(out2.contains("Mock教练"));
     }

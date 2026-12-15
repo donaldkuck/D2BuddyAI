@@ -28,6 +28,90 @@ pub struct MetaData {
     pub valid_items: Vec<String>,
     #[serde(default)]
     pub heroes: HashMap<String, HeroMeta>,
+    /// 装备明细（内部名 -> 属性），数据源为 odota/dotaconstants 的 items.json。
+    /// `valid_items` 仍是白名单真相源；此表提供价格/属性/技能说明供 prompt 引用。
+    #[serde(default)]
+    pub items: HashMap<String, ItemMeta>,
+}
+
+/// 单件装备的属性与说明（由 sync_meta.py 从官方常量生成，勿手改，去脚本里改）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemMeta {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub cost: Option<i64>,
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// 渲染后的属性行，如 "+50 Damage"、"+7.5 Health Regeneration"。
+    #[serde(default)]
+    pub attributes: Vec<String>,
+    #[serde(default)]
+    pub abilities: Vec<ItemAbility>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemAbility {
+    /// active | passive
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// 英雄基础属性（来自 dotaconstants heroes.json 的基础值，不含装备/等级成长计算）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeroAttributes {
+    #[serde(default)]
+    pub primary_attr: String,
+    #[serde(default)]
+    pub strength_base: f64,
+    #[serde(default)]
+    pub agility_base: f64,
+    #[serde(default)]
+    pub intelligence_base: f64,
+    #[serde(default)]
+    pub strength_gain: f64,
+    #[serde(default)]
+    pub agility_gain: f64,
+    #[serde(default)]
+    pub intelligence_gain: f64,
+    #[serde(default)]
+    pub base_health: i64,
+    #[serde(default)]
+    pub base_mana: i64,
+    #[serde(default)]
+    pub base_armor: f64,
+    #[serde(default)]
+    pub base_attack_min: i64,
+    #[serde(default)]
+    pub base_attack_max: i64,
+    #[serde(default)]
+    pub attack_range: i64,
+    #[serde(default)]
+    pub move_speed: i64,
+    #[serde(default)]
+    pub projectile_speed: i64,
+}
+
+/// 英雄技能条目（来自 dotaconstants abilities.json）。
+/// `ultimate` 为启发式标记（首级冷却 ≥50 秒），根源数据没有大招字段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AbilityMeta {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub ultimate: bool,
+    #[serde(default)]
+    pub cooldowns: Vec<String>,
+    #[serde(default)]
+    pub mana_costs: Vec<String>,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +154,12 @@ pub struct HeroMeta {
     pub good_against: Vec<String>,
     #[serde(default)]
     pub playstyle_notes: String,
+    /// 官方基础属性（dotaconstants 生成；手工条目可为 None）。
+    #[serde(default)]
+    pub attributes: Option<HeroAttributes>,
+    /// 技能列表（dotaconstants 生成，按游戏内顺序）。
+    #[serde(default)]
+    pub abilities: Vec<AbilityMeta>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,6 +208,10 @@ impl MetaStore {
         self.data.heroes.get(internal_name)
     }
 
+    pub fn item(&self, internal_name: &str) -> Option<&ItemMeta> {
+        self.data.items.get(internal_name)
+    }
+
     /// 装备是否在当前版本白名单内（入参为已去除 `item_` 前缀的内部名）。
     pub fn is_valid_item(&self, internal_name: &str) -> bool {
         self.data.valid_items.iter().any(|i| i == internal_name)
@@ -158,6 +252,11 @@ mod tests {
         "wisdom_rune_interval_sec": 420
       },
       "valid_items": ["black_king_bar", "blink", "bfury", "manta"],
+      "items": {
+        "bfury": {"display_name": "Battle Fury", "cost": 3900, "components": ["pers"],
+                  "attributes": ["+ 50 Damage", "+ 7.5 Health Regeneration"],
+                  "abilities": [{"type": "passive", "title": "Cleave", "description": "60% cleave"}]}
+      },
       "heroes": {
         "npc_dota_hero_antimage": {
           "display_name": "敌法师",
@@ -173,7 +272,12 @@ mod tests {
           },
           "counters": ["npc_dota_hero_axe"],
           "good_against": ["npc_dota_hero_medusa"],
-          "playstyle_notes": "狂战成型前避免无意义参团"
+          "playstyle_notes": "狂战成型前避免无意义参团",
+          "attributes": {"primary_attr": "agi", "strength_base": 21, "agility_base": 25,
+                         "base_attack_min": 29, "base_attack_max": 33, "move_speed": 315},
+          "abilities": [{"name": "antimage_mana_void", "display_name": "Mana Void",
+                         "ultimate": true, "cooldowns": ["100", "85", "70"],
+                         "mana_costs": ["225"], "description": "damage per mana missing"}]
         }
       }
     }"#;
@@ -185,6 +289,34 @@ mod tests {
         let am = store.hero("npc_dota_hero_antimage").unwrap();
         assert_eq!(am.display_name, "敌法师");
         assert_eq!(am.item_progression.core, vec!["manta", "black_king_bar"]);
+        let attrs = am.attributes.as_ref().unwrap();
+        assert_eq!(attrs.primary_attr, "agi");
+        assert_eq!(attrs.base_attack_min, 29);
+        assert!(am.abilities[0].ultimate);
+        assert_eq!(am.abilities[0].cooldowns, vec!["100", "85", "70"]);
+        let bfury = store.item("bfury").unwrap();
+        assert_eq!(bfury.cost, Some(3900));
+        assert!(bfury.attributes.iter().any(|a| a.contains("Damage")));
+        assert_eq!(bfury.abilities[0].title, "Cleave");
+    }
+
+    #[test]
+    fn loads_workspace_meta_file() {
+        // 仓库内 data/meta_current.json（sync_meta.py 生成）应能被当前 schema 加载，
+        // 且包含完整英雄/装备条目（防 schema 漂移把字段吞掉）。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/meta_current.json");
+        if !path.exists() {
+            return;
+        }
+        let store = MetaStore::load(&path).unwrap();
+        assert!(store.data().heroes.len() >= 100, "heroes={}", store.data().heroes.len());
+        assert!(store.data().items.len() >= 100, "items={}", store.data().items.len());
+        let am = store.hero("npc_dota_hero_antimage").expect("antimage present");
+        assert!(am.attributes.is_some());
+        assert!(!am.abilities.is_empty());
+        let bfury = store.item("bfury").expect("bfury present");
+        assert!(bfury.cost.unwrap_or(0) > 0);
+        assert!(store.check_progression_against_whitelist().is_empty());
     }
 
     #[test]

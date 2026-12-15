@@ -12,11 +12,11 @@ GSI 接口推送，不注入游戏进程、不读内存、不自动操作键鼠�
 # 1) 无 Dota 环境冒烟测试：回放合成 GSI 帧，验证全链路
 cargo run -p d2buddy-app -- --demo
 
-# 2) 单元测试（24 个：解析/差分/冷却/白名单/配置/HTTP LLM 对拍假服务器）
+# 2) 单元测试（28 个：解析/差分/冷却/白名单/配置/HTTP LLM 对拍假服务器）
 cargo test --workspace
 
-# 3) 知识库一致性校验（白名单）
-python3 scripts/sync_meta.py
+# 3) 同步最新版本知识库（dotaconstants 官方常量 -> data/meta_current.json，含全部英雄属性/技能与装备明细）
+python3 scripts/sync_meta.py            # 联网拉取并生成；--from-dir DIR 离线生成；--check 只校验一致性
 
 # 4) 接真实 Dota 2：启动监听并把 cfg 装进游戏配置目录
 cargo run -p d2buddy-app -- --print-gsi-cfg    # 先看 cfg 内容
@@ -57,7 +57,7 @@ timeout_secs = 60
 | Crate | 职责 | Phase 1 状态 |
 | :--- | :--- | :--- |
 | `d2buddy-gsi` | axum 本地 HTTP 接收官方 GSI 推送；cfg 生成/安装探测 | ✅ 已实现（字段按公开规范，真实样本待复核） |
-| `d2buddy-meta` | `meta_current.json` 全量加载、内存查询、装备白名单校验 | ✅ 已实现（示例数据：3 英雄/23 装备） |
+| `d2buddy-meta` | `meta_current.json` 全量加载、内存查询、装备白名单校验；schema v2 含装备明细（价格/组件/属性行/技能说明）、英雄基础属性与技能（冷却/耗蓝/说明），由 `sync_meta.py` 从 dotaconstants 生成并保留手工策展字段 | ✅ 已实现（128 英雄/214 装备） |
 | `d2buddy-core` | 快照差分（`GameEvent`）、分组冷却+全局间隔过滤、局势摘要压缩 | ✅ 已实现（含单测） |
 | `d2buddy-llm` | 文本 LLM trait（整段+chat 双消息+流式）、带白名单约束的 Prompt、OpenAI 兼容 HTTP 实现、Mock/未配置实现 | ✅ 已实现（DeepSeek 真实 Key 端到端验证通过，见下） |
 | `d2buddy-voice` | 全双工语音配置契约（三种触发模式）+ 本地离线管线（feature `local`：Silero VAD / SenseVoice ASR / Melo+Kokoro TTS / cpal I/O） | ✅ 离线 POC 已跑通（见下「本地离线语音 POC」）；唤醒词/回声消除未做 |
@@ -155,8 +155,10 @@ Piper 接入的关键坑（已解决）：sherpa-onnx v2 移除了内置 espeak 
 
 1. **真实 GSI 样本**：抓一局 BP+对局的原始推送替换合成样本，
    复核 `draft` 结构（当前按原始 JSON 指纹检测变更）与各字段位置。
-2. **知识库数据源与分发**：`sync_meta.py` 的统计来源（OpenDota 等）、
-   `manifest.json` 结构与下载地址、由谁托管/何时跑提炼流水线。
+2. ~~知识库数据源~~（已解决：odota/dotaconstants 官方常量经 `sync_meta.py` 生成，
+   含英雄属性/技能/装备明细；策展字段以现有文件为 overlay 保留）；
+   **剩余**：`manifest.json` 结构与客户端热更新分发地址、托管与提炼流水线。
+   英雄/装备中文显示名目前仅策展条目有中文，其余为英文原名（LLM 可自行对应俗称）。
 3. ~~文本 LLM 供应商~~（已解决：OpenAI 兼容 HTTP 实现，换供应商只改配置，
    见上文「接入真实文本 LLM」）；**实时语音引擎选型仍待定**（豆包全双工 /
    OpenAI Realtime / Gemini Live / 本地 sherpa 流水线），含中文 Dota 热词效果、
