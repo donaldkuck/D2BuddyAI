@@ -1160,3 +1160,101 @@ fn next_item_does_not_double_count_or_assume_gold() {
     r.push(f);
     assert!(r.ctx.next_purchase(&r.store, r.at(1200)).contains("物品栏"));
 }
+
+#[tokio::test]
+async fn physical_items_follow_role_and_do_not_rebuy_a_shield() {
+    let mut r = game();
+    let mut frame = gear(1200, "slot1", "boots");
+    frame.hero.as_mut().unwrap().name = Some("npc_dota_hero_axe".into());
+    frame.player.as_mut().unwrap().gold = Some(1000);
+    frame.draft = Some(
+        serde_json::json!({"team3":{"picks":["npc_dota_hero_drow_ranger","npc_dota_hero_slardar"]}}),
+    );
+    r.ctx.watch_role("3");
+    r.push(frame.clone());
+    let q = "下一件出什么？";
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("刃甲") && line.contains("物理伤害技能"),
+        "{line}"
+    );
+    r.ctx.watch_role("5");
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("长盾") && line.contains("还差250金"),
+        "{line}"
+    );
+    frame
+        .hero
+        .as_mut()
+        .unwrap()
+        .items
+        .get_mut("slot1")
+        .unwrap()
+        .name = Some("item_pavise".into());
+    r.push(frame.clone());
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("炎阳纹章") && line.contains("还差325金"),
+        "{line}"
+    );
+    frame
+        .hero
+        .as_mut()
+        .unwrap()
+        .items
+        .get_mut("slot1")
+        .unwrap()
+        .name = Some("item_solar_crest".into());
+    r.push(frame);
+    let line = local(r.ask(q)).await;
+    assert!(
+        !line.contains("长盾") && !line.contains("炎阳纹章"),
+        "{line}"
+    );
+}
+
+#[test]
+fn mixed_or_uncertain_drafts_keep_the_default_route() {
+    let mut r = game();
+    r.ctx.watch_role("3");
+    let mut f = gear(1200, "slot1", "boots");
+    f.hero.as_mut().unwrap().name = Some("npc_dota_hero_axe".into());
+    let physical = "npc_dota_hero_drow_ranger";
+    let other = "npc_dota_hero_slardar";
+    for draft in [
+        serde_json::json!({"team3":{"picks":[physical,physical]}}),
+        serde_json::json!({"team2":{"picks":[physical]},"team3":{"picks":[physical,other]}}),
+        serde_json::json!({"team3":{"picks":[physical,other,"npc_dota_hero_lion","npc_dota_hero_lina"]}}),
+    ] {
+        f.draft = Some(draft);
+        r.push(f.clone());
+        let line = r.ctx.next_purchase(&r.store, r.at(1200));
+        assert!(
+            line.contains("闪烁匕首") && !line.contains("伤害技能"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn armor_statistics_must_match_stage_and_game_mode() {
+    let mut r = game();
+    r.ctx.watch_role("2");
+    let mut f = gear(1200, "slot1", "boots");
+    f.draft = Some(
+        serde_json::json!({"team3":{"picks":["npc_dota_hero_drow_ranger","npc_dota_hero_slardar"]}}),
+    );
+    r.push(f.clone());
+    assert!(!r.ctx.next_purchase(&r.store, r.at(1200)).contains("希瓦"));
+    f.map.as_mut().unwrap().clock_time = Some(1900);
+    r.push(f.clone());
+    let line = r.ctx.next_purchase(&r.store, r.at(1900));
+    assert!(
+        line.contains("希瓦") && line.contains("物理伤害技能"),
+        "{line}"
+    );
+    f.map.as_mut().unwrap().game_mode = Some(serde_json::json!(23));
+    r.push(f);
+    assert!(!r.ctx.next_purchase(&r.store, r.at(1900)).contains("希瓦"));
+}

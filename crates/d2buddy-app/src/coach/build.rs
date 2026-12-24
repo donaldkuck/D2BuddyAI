@@ -40,6 +40,8 @@ fn purpose(key: &str, support: bool) -> Option<&'static str> {
         "spirit_vessel" => "压制对手的生命恢复",
         "cyclone" => "留一个打断或自保手段",
         "guardian_greaves" => "跟队补给，延长推进时间",
+        "solar_crest" if support => "给被集火的队友补护甲和物理护盾",
+        "assault" if !support => "提高自身和附近队友的护甲",
         "pavise" => "给被物理伤害集火的队友套盾",
         "black_king_bar" if !support => "给自己争取进场后的输出时间",
         "blade_mail" if !support => "让对手集火你时承担反伤",
@@ -113,21 +115,27 @@ impl GameContext {
         };
         let (allies, enemies, _) = self.sides();
         let mut seen = std::collections::HashSet::new();
-        let magic = enemies
-            .iter()
-            .filter(|e| {
-                !allies.contains(e)
-                    && Some(e.as_str()) != s.hero_name.as_deref()
-                    && seen.insert(e.as_str())
-                    && store.hero(e).is_some_and(|h| {
-                        h.abilities
-                            .iter()
-                            .filter(|a| a.damage_type.contains("Magical"))
-                            .count()
-                            >= 2
-                    })
-            })
-            .count();
+        let (mut magic, mut physical) = (0, 0);
+        for enemy in enemies {
+            if allies.contains(enemy) || Some(enemy) == s.hero_name.as_ref() || !seen.insert(enemy)
+            {
+                continue;
+            }
+            let Some(other) = store.hero(enemy) else {
+                continue;
+            };
+            // Count each hero at most once per type. These are kit tags, not observed damage.
+            let multiple = |kind: &str| {
+                other
+                    .abilities
+                    .iter()
+                    .filter(|a| a.damage_type.contains(kind))
+                    .nth(1)
+                    .is_some()
+            };
+            magic += usize::from(multiple("Magical"));
+            physical += usize::from(multiple("Physical"));
+        }
         let stage = if clock < 600 {
             "early"
         } else if clock < 1800 {
@@ -142,7 +150,7 @@ impl GameContext {
             .unwrap_or_default();
         let mut choice = None;
         let regular = s.game_mode.as_deref() != Some("turbo");
-        if clock >= 600 && magic >= 2 {
+        if clock >= 600 && magic >= 2 && magic > physical {
             let key = if support {
                 "glimmer_cape"
             } else {
@@ -154,6 +162,42 @@ impl GameContext {
                     || (regular && stats.iter().any(|x| x.item == key && x.games >= 10)))
             {
                 choice = Some((key, format!("已知对面有{magic}名英雄各有多个魔法伤害技能")));
+            }
+        }
+        if clock >= 600 && physical >= 2 && physical > magic {
+            let armor = |key: &str| matches!(key, "blade_mail" | "shivas_guard" | "assault");
+            let candidate = if support {
+                // Solar Crest already contains Pavise. Never recommend its component again.
+                let has_shield = s.items.iter().chain(&self.stash).any(|k| k == "pavise");
+                let key = if has_shield { "solar_crest" } else { "pavise" };
+                valid(key).then_some(key)
+            } else {
+                hero.item_progression
+                    .core
+                    .iter()
+                    .map(String::as_str)
+                    .find(|k| armor(k) && valid(k))
+                    .or_else(|| {
+                        if !regular {
+                            return None;
+                        }
+                        stats
+                            .iter()
+                            .filter(|x| {
+                                x.stage == stage
+                                    && x.games >= 10
+                                    && armor(&x.item)
+                                    && valid(&x.item)
+                            })
+                            .max_by_key(|x| x.games)
+                            .map(|x| x.item.as_str())
+                    })
+            };
+            if let Some(key) = candidate {
+                choice = Some((
+                    key,
+                    format!("已知对面有{physical}名英雄各有多个物理伤害技能"),
+                ));
             }
         }
         if choice.is_none() && !support && clock >= 600 {
@@ -197,7 +241,10 @@ impl GameContext {
         let title = label(key).unwrap();
         let item = store.item(key).unwrap();
         let cost = item.cost.unwrap();
-        let action = purpose(key, support).unwrap();
+        let action = match key {
+            "blade_mail" if physical >= 2 && physical > magic => "补护甲，进场被集火时可以开反伤",
+            _ => purpose(key, support).unwrap(),
+        };
         let credit = component_credit(key, s, &self.stash, store);
         let mut budget = format!("整件参考价{cost}金，");
         if credit > 0 && credit < cost {
