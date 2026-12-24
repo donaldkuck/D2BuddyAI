@@ -592,6 +592,13 @@ impl GameContext {
         self.panel_focus.compact(now)
     }
 
+    pub(super) fn local_review(&self) -> &str {
+        if self.latest.as_ref().and_then(|s| s.game_state.as_deref()) != Some(STATE_POST_GAME) {
+            return "还未收到本局结算，暂时没有赛后复盘。";
+        }
+        self.growth.report.as_deref().unwrap_or("这局没有足够的观测记录，无法生成本地复盘。")
+    }
+
     pub(super) fn panel_state(
         &self,
         store: &MetaStore,
@@ -599,6 +606,12 @@ impl GameContext {
         advice: &str,
     ) -> serde_json::Value {
         let snapshot = self.latest.as_ref();
+        if snapshot.and_then(|s| s.game_state.as_deref()) == Some(STATE_POST_GAME) {
+            let (summary, outlook, goal) = self.growth.recap.as_ref()
+                .map(|r| (r.summary.as_str(), r.outlook.as_str(), r.goal.as_str()))
+                .unwrap_or((self.local_review(), "—", "—"));
+            return serde_json::json!({"clock":"赛后复盘","advice":summary,"outlook":outlook,"goal":goal,"compact":false});
+        }
         let goal = match (self.lane, snapshot.and_then(|s| s.hero_name.as_deref())) {
             (None, _) => "在联动终端输入 1–5 设置位置".into(),
             (Some(lane), Some(hero))
@@ -1299,6 +1312,7 @@ impl GameContext {
                 self.lane,
                 self.practice.finished_tip(),
                 self.tempo.review(),
+                self.practice.finished_goal.as_deref(),
             );
             facts
         } else {

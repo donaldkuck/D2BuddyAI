@@ -1358,3 +1358,60 @@ fn one_or_ambiguous_controller_does_not_trigger_reflection() {
         );
     }
 }
+
+#[tokio::test]
+async fn review_reuses_the_panel_goal_and_keeps_only_this_games_measurements() {
+    let mut r = game();
+    r.push(point(90, 3, 0, 90));
+    r.ctx.watch_role("2");
+    r.push(point(300, 12, 1, 90));
+    let mut at_ten = point(600, 50, 2, 90);
+    at_ten.player.as_mut().unwrap().deaths = Some(3);
+    r.push(at_ten);
+    let mut post = point(1800, 200, 20, 90);
+    post.map.as_mut().unwrap().game_state = Some(d2buddy_core::STATE_POST_GAME.into());
+    post.hero = None;
+    post.player.as_mut().unwrap().deaths = Some(15);
+    r.push(post.clone());
+    let line = local(r.take(1800).unwrap()).await;
+    assert_eq!(line, r.ctx.local_review());
+    assert!(
+        line.contains("差距缩小了11个") && line.contains("前10分钟阵亡3次"),
+        "{line}"
+    );
+    assert!(!line.contains("15次"));
+    let panel = r.ctx.panel_state(&r.store, r.at(1800), "");
+    assert_eq!(panel["clock"], "赛后复盘");
+    assert_eq!(panel["goal"], "10 分钟阵亡不超过 2 次");
+    assert!(
+        line.contains(panel["goal"].as_str().unwrap()) && line.contains("退路"),
+        "{line}"
+    );
+    r.finish(1800);
+    r.push(post.clone());
+    assert!(r.take(1800).is_none());
+    assert_eq!(r.ctx.local_review(), line);
+    r.push(point(10, 0, 0, 90));
+    assert!(r.ctx.local_review().contains("还未收到"));
+    r.ctx.watch_role("2");
+    r.push(point(302, 25, 1, 90));
+    r.push(post);
+    assert!(!r.ctx.local_review().contains("前10分钟阵亡"));
+    assert_eq!(r.ctx.panel_state(&r.store, r.at(1800), "")["goal"], "—");
+}
+
+#[test]
+fn support_review_uses_deaths_without_core_benchmark() {
+    let mut r = game();
+    r.push(point(100, 3, 0, 80));
+    r.ctx.watch_role("5");
+    r.push(point(600, 12, 0, 80));
+    let mut post = point(1800, 180, 0, 90);
+    post.map.as_mut().unwrap().game_state = Some(d2buddy_core::STATE_POST_GAME.into());
+    r.push(post);
+    let line = r.ctx.local_review();
+    assert!(
+        line.contains("10 分钟阵亡不超过 0 次") && !line.contains("职业中位数"),
+        "{line}"
+    );
+}

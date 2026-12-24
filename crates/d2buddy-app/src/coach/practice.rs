@@ -85,6 +85,7 @@ struct Round {
 pub(super) struct Practice {
     round: Round,
     last_tip: Option<&'static str>,
+    pub(super) finished_goal: Option<String>,
     records: Vec<Record>,
     path: Option<PathBuf>,
     pub(super) dashboard: bool,
@@ -169,6 +170,11 @@ impl Practice {
             .iter()
             .rev()
             .find(|r| r.hero == hero && r.lane == lane && r.patch == patch)?;
+        Self::goal_for(r)
+    }
+
+    fn goal_for(r: &Record) -> Option<String> {
+        let lane = r.lane;
         let stats = r.stats.as_ref()?;
         if lane.support() || r.drill == Drill::ProtectLife || stats.deaths.is_some_and(|n| n >= 2) {
             return Some(format!(
@@ -307,6 +313,7 @@ impl Practice {
 
     pub fn finish(&mut self, store: &MetaStore, outcome: Option<Outcome>) -> Option<String> {
         self.last_tip = None;
+        self.finished_goal = None;
         let mut r = std::mem::take(&mut self.round);
         r.stats.items.retain(|key, _| store.is_valid_item(key));
         if r.five.is_none()
@@ -345,7 +352,7 @@ impl Practice {
                 .zip(lower)
                 .is_some_and(|(n, floor)| n < floor)
         };
-        let drill = if r.deaths >= 2 {
+        let drill = if r.deaths >= 2 || r.stats.deaths.is_some_and(|n| n >= 2) {
             Drill::ProtectLife
         } else if below(
             r.five,
@@ -373,6 +380,8 @@ impl Practice {
             outcome,
             stats: Some(r.stats),
         });
+        // Use only the record just finalized, never a previous match's goal.
+        self.finished_goal = self.records.last().and_then(Self::goal_for);
         if self.records.len()
             > if self.path.is_some() {
                 MAX_GAMES

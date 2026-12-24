@@ -1,8 +1,8 @@
 //! 本局补刀检查点、装备首次携带时间和首次确认的团队压力，换局清空。
-use super::strategy;
 #[cfg(any(feature = "voice-local", test))]
 use super::conversation::Reference;
 use super::lanes;
+use super::strategy;
 use d2buddy_core::GameSnapshot;
 use d2buddy_meta::{Lane, MetaStore};
 use std::{collections::BTreeMap, time::Instant};
@@ -13,10 +13,18 @@ pub(super) struct Growth {
     turbo: bool,
     pressure: Option<String>,
     pub(super) report: Option<String>,
+    pub(super) recap: Option<Recap>,
+    ten_deaths: Option<i32>,
     checkpoints: [Option<(i32, Option<Lane>)>; 2],
     first: BTreeMap<String, i64>,
     received: Option<Instant>,
     last_hits: Option<i32>,
+}
+
+pub(super) struct Recap {
+    pub summary: String,
+    pub outlook: String,
+    pub goal: String,
 }
 
 fn time(t: i64) -> String {
@@ -36,6 +44,11 @@ impl Growth {
         self.hero.clone_from(&s.hero_name);
         self.turbo |= s.game_mode.as_deref() == Some("turbo");
         self.received = Some(now);
+        if t == 600 {
+            if let Some(n) = s.deaths.filter(|&n| n >= 0) {
+                self.ten_deaths = Some(n);
+            }
+        }
         if let Some(hits) = s.last_hits.filter(|&h| h >= 0) {
             if self.last_hits.is_some_and(|last| hits < last) {
                 self.checkpoints = [None; 2];
@@ -158,36 +171,7 @@ impl Growth {
             ));
         }
         let t = s.clock_time?;
-        let mut facts = Vec::new();
-        let mut gaps = [None; 2];
-        for (i, point) in self.checkpoints.iter().enumerate() {
-            let Some((hits, role)) = *point else { continue };
-            let minute = 5 * (i + 1);
-            let sample = profile
-                .filter(|_| role == lane && lane.is_some_and(|l| !l.support()))
-                .and_then(|p| {
-                    if i == 0 {
-                        p.lh5.as_ref()
-                    } else {
-                        p.lh10.as_ref()
-                    }
-                });
-            let mut line = format!("{minute}分钟正补{hits}个");
-            if let Some(sample) = sample {
-                gaps[i] = Some(i64::from(hits) - i64::from(sample.median));
-                line.push_str(&format!("，同位置职业中位数{}个", sample.median));
-            }
-            facts.push(line);
-        }
-        if let [Some(first), Some(second)] = gaps {
-            if first < 0 && second >= 0 {
-                facts.push("十分钟时已经追上参考中位数".into());
-            } else if first < 0 && second < 0 && second > first {
-                facts.push(format!("和参考中位数的差距缩小了{}个", second - first));
-            } else if second < 0 && second < first {
-                facts.push(format!("十分钟时比参考中位数少{}个", -second));
-            }
-        }
+        let (mut facts, comparable) = self.farm_facts(profile, lane);
         if facts.is_empty() {
             if let Some(n) = s.last_hits.filter(|&n| n >= 0) {
                 facts.push(format!("{}正补{n}个", time(t)))
@@ -211,7 +195,7 @@ impl Growth {
             facts.push("你这局打几号位？".into())
         } else if s.game_mode.as_deref() == Some("turbo") {
             facts.push("极速模式不对照常规职业样本".into())
-        } else if gaps == [None; 2] && self.checkpoints.iter().any(Option::is_some) {
+        } else if !comparable && self.checkpoints.iter().any(Option::is_some) {
             facts.push("没有匹配的同位置样本，暂时不能判断快慢".into())
         }
         Some(facts.join("。"))
@@ -241,12 +225,53 @@ impl Growth {
         }
     }
 
+    fn farm_facts(
+        &self,
+        profile: Option<&d2buddy_meta::LaneProfile>,
+        lane: Option<Lane>,
+    ) -> (Vec<String>, bool) {
+        let mut facts = Vec::new();
+        let mut gaps = [None; 2];
+        for (i, point) in self.checkpoints.iter().enumerate() {
+            let Some((hits, role)) = *point else { continue };
+            let minute = 5 * (i + 1);
+            let sample = profile
+                .filter(|_| role == lane && lane.is_some_and(|l| !l.support()))
+                .and_then(|p| {
+                    if i == 0 {
+                        p.lh5.as_ref()
+                    } else {
+                        p.lh10.as_ref()
+                    }
+                });
+            let mut line = format!("{minute}分钟正补{hits}个");
+            if let Some(sample) = sample {
+                gaps[i] = Some(i64::from(hits) - i64::from(sample.median));
+                line.push_str(&format!("，同位置职业中位数{}个", sample.median));
+            }
+            facts.push(line);
+        }
+        if let [Some(first), Some(second)] = gaps {
+            if first < 0 && second >= 0 {
+                facts.push("十分钟时已经追上参考中位数".into());
+            } else if first < 0 && second < 0 && second > first {
+                facts.push(format!("和参考中位数的差距缩小了{}个", second - first));
+            } else if first < 0 && second < first {
+                facts.push(format!("和参考中位数的差距扩大了{}个", first - second));
+            } else if second < 0 && second < first {
+                facts.push(format!("十分钟时比参考中位数少{}个", -second));
+            }
+        }
+        (facts, gaps != [None; 2])
+    }
+
     pub(super) fn finish(
         &mut self,
         store: &MetaStore,
         lane: Option<Lane>,
         tip: Option<&str>,
         exercise: Option<&str>,
+        goal: Option<&str>,
     ) {
         if self.report.is_some() {
             return;
@@ -257,23 +282,19 @@ impl Growth {
         let profile = lane
             .filter(|_| !self.turbo)
             .and_then(|l| store.lane_profile(hero, l));
-        let mut facts = Vec::new();
+        let (mut facts, _) = self.farm_facts(profile, lane);
+        if let Some(n) = self.ten_deaths {
+            facts.push(format!("前10分钟阵亡{n}次"));
+        }
+        // The panel has three lines. Leave benchmarks and gear details in the full report.
+        let mut summary = Vec::new();
         for (i, point) in self.checkpoints.iter().enumerate() {
-            let Some((hits, role)) = *point else { continue };
-            let mut line = format!("{}分钟正补{hits}个", 5 * (i + 1));
-            if let Some(sample) = profile
-                .filter(|_| role == lane && lane.is_some_and(|l| !l.support()))
-                .and_then(|p| {
-                    if i == 0 {
-                        p.lh5.as_ref()
-                    } else {
-                        p.lh10.as_ref()
-                    }
-                })
-            {
-                line.push_str(&format!("，同位置职业中位数{}个", sample.median));
+            if let Some((hits, _)) = point {
+                summary.push(format!("{}分钟正补{hits}个", 5 * (i + 1)));
             }
-            facts.push(line);
+        }
+        if let Some(n) = self.ten_deaths {
+            summary.push(format!("前10分钟阵亡{n}次"));
         }
         if let Some((at, item)) = profile.and_then(|p| {
             p.items
@@ -315,6 +336,19 @@ impl Growth {
         } else {
             "转场前先确认这波兵由谁来收。"
         });
-        self.report = Some(format!("{line}下局练一件事，{drill}"));
+        let target = goal.map_or_else(|| drill.to_owned(), |g| format!("{g}。{drill}"));
+        self.recap = Some(Recap {
+            summary: if summary.is_empty() {
+                "在联动终端输入 r 查看详情".into()
+            } else {
+                summary.join("，")
+            },
+            outlook: self
+                .pressure
+                .clone()
+                .unwrap_or_else(|| "未记录到连续掉塔或人头差扩大节点".into()),
+            goal: goal.unwrap_or(drill).into(),
+        });
+        self.report = Some(format!("{line}下局练一件事，{target}"));
     }
 }
