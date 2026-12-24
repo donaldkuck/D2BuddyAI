@@ -737,6 +737,9 @@ impl GameContext {
                 return Turn::local(line.clone());
             }
         }
+        if matches!(text.trim().trim_end_matches(['？','?','。']), "要带粉吗" | "要买粉吗" | "需要反隐吗" | "谁带反隐" | "我有反隐吗") {
+            return Turn::local(self.detection(store, Instant::now()));
+        }
         if build::asks(text) {
             return Turn::local(self.next_purchase(store, Instant::now()));
         }

@@ -1258,3 +1258,103 @@ fn armor_statistics_must_match_stage_and_game_mode() {
     r.push(f);
     assert!(!r.ctx.next_purchase(&r.store, r.at(1900)).contains("希瓦"));
 }
+
+fn draft_frame(names: &[&str], slot: &str, item: &str) -> GsiPayload {
+    let mut f = gear(1200, slot, item);
+    let picks = names
+        .iter()
+        .map(|n| format!("npc_dota_hero_{n}"))
+        .collect::<Vec<_>>();
+    f.draft = Some(serde_json::json!({"team3":{"picks":picks}}));
+    f
+}
+
+#[tokio::test]
+async fn detection_checks_known_opponents_slots_and_expiry() {
+    let mut r = game();
+    let q = "要带粉吗？";
+    for (slot, item, expected) in [
+        ("slot1", "boots", "参考价80金"),
+        ("slot6", "dust", "背包"),
+        ("stash0", "gem", "储藏处"),
+        ("slot2", "dust", "主栏有显影之尘"),
+        ("slot2", "gem", "主栏有真视宝石"),
+    ] {
+        r.push(draft_frame(&["riki", "riki"], slot, item));
+        let line = local(r.ask(q)).await;
+        assert!(
+            line.contains("1名英雄") && line.contains(expected),
+            "{line}"
+        );
+    }
+    assert!(r.ctx.detection(&r.store, r.at(1208)).contains("过期"));
+    let mut f = draft_frame(&["riki"], "slot1", "boots");
+    f.player.as_mut().unwrap().team = Some("dire".into());
+    r.push(f);
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("信息不足") && !line.contains("80金"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn counter_build_distinguishes_control_from_recovery() {
+    let mut r = game();
+    r.ctx.watch_role("5");
+    let q = "下一件出什么？";
+    let heal = ["dazzle", "huskar"];
+    r.push(draft_frame(&heal, "slot1", "boots"));
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("魂之灵瓮") && line.contains("回复技能"),
+        "{line}"
+    );
+    let both = ["lion", "shadow_shaman", "dazzle", "huskar"];
+    r.push(draft_frame(&both, "slot1", "boots"));
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("清莲宝珠") && line.contains("2名英雄") && line.contains("仍会生效"),
+        "{line}"
+    );
+    r.ctx.watch_role("2");
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("黑皇杖") && line.contains("指向性控制"),
+        "{line}"
+    );
+    r.push(draft_frame(&both, "slot1", "urn_of_shadows"));
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("魂之灵瓮") && line.contains("1850金"),
+        "{line}"
+    );
+    r.push(draft_frame(&both, "slot1", "spirit_vessel"));
+    assert!(local(r.ask(q)).await.contains("黑皇杖"));
+    let mut f = draft_frame(&heal, "slot1", "bfury");
+    f.hero.as_mut().unwrap().name = Some("npc_dota_hero_antimage".into());
+    r.push(f);
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("斯嘉蒂之眼") && line.contains("普攻"),
+        "{line}"
+    );
+}
+
+#[test]
+fn one_or_ambiguous_controller_does_not_trigger_reflection() {
+    let mut r = game();
+    r.ctx.watch_role("4");
+    for picks in [
+        &["shadow_shaman", "shadow_shaman"][..],
+        &["enigma", "axe"],
+        &["dazzle", "dazzle"],
+    ] {
+        r.push(draft_frame(picks, "slot1", "boots"));
+        let line = r.ctx.next_purchase(&r.store, r.at(1200));
+        assert!(
+            !line.contains("清莲宝珠") && !line.contains("2名英雄具备治疗"),
+            "{line}"
+        );
+    }
+}

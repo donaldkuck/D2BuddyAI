@@ -1,4 +1,5 @@
 //! On-demand next purchase. Never infer recipe balance or shop access from gold.
+mod threats;
 use super::GameContext;
 use d2buddy_meta::MetaStore;
 use std::time::Instant;
@@ -37,7 +38,10 @@ fn purpose(key: &str, support: bool) -> Option<&'static str> {
         "force_staff" => "帮自己或队友拉开距离",
         "glimmer_cape" => "给被集火的队友争取撤退时间",
         "pipe" => "集合前先和队友确认谁负责团队魔法防护",
-        "spirit_vessel" => "压制对手的生命恢复",
+        "lotus_orb" if support => {
+            "提前给可能被先手的队友套盾，能反弹多数指向性技能，原技能仍会生效"
+        }
+        "spirit_vessel" => "先确认队友没在做同一件，有能量后对高回复目标使用",
         "cyclone" => "留一个打断或自保手段",
         "guardian_greaves" => "跟队补给，延长推进时间",
         "solar_crest" if support => "给被集火的队友补护甲和物理护盾",
@@ -113,29 +117,8 @@ impl GameContext {
                 && !(boots(key) && upgraded)
                 && label(key).is_some()
         };
-        let (allies, enemies, _) = self.sides();
-        let mut seen = std::collections::HashSet::new();
-        let (mut magic, mut physical) = (0, 0);
-        for enemy in enemies {
-            if allies.contains(enemy) || Some(enemy) == s.hero_name.as_ref() || !seen.insert(enemy)
-            {
-                continue;
-            }
-            let Some(other) = store.hero(enemy) else {
-                continue;
-            };
-            // Count each hero at most once per type. These are kit tags, not observed damage.
-            let multiple = |kind: &str| {
-                other
-                    .abilities
-                    .iter()
-                    .filter(|a| a.damage_type.contains(kind))
-                    .nth(1)
-                    .is_some()
-            };
-            magic += usize::from(multiple("Magical"));
-            physical += usize::from(multiple("Physical"));
-        }
+        let threats = self.threats(store);
+        let (magic, physical) = (threats.magic, threats.physical);
         let stage = if clock < 600 {
             "early"
         } else if clock < 1800 {
@@ -148,23 +131,61 @@ impl GameContext {
             .as_ref()
             .map(|h| h.item_popularity.as_slice())
             .unwrap_or_default();
-        let mut choice = None;
         let regular = s.game_mode.as_deref() != Some("turbo");
-        if clock >= 600 && magic >= 2 && magic > physical {
+        let fits = |key: &str| {
+            hero.item_progression.core.iter().any(|k| k == key)
+                || (regular && stats.iter().any(|x| x.item == key && x.games >= 10))
+        };
+        let has_urn = s
+            .items
+            .iter()
+            .chain(&self.stash)
+            .any(|k| k == "urn_of_shadows");
+        let mut choice = None;
+        if clock >= 600 {
+            // A player with an urn can finish the upgrade. Otherwise prioritize targeted control.
+            let upgrade = has_urn && threats.recovery > 0 && valid("spirit_vessel");
+            let control_item = if support {
+                "lotus_orb"
+            } else {
+                "black_king_bar"
+            };
+            if upgrade {
+                choice = Some((
+                    "spirit_vessel",
+                    "已有影之灵龛，对面有治疗或高回复技能".into(),
+                ));
+            } else if threats.control >= 2 && valid(control_item) && (support || fits(control_item))
+            {
+                choice = Some((
+                    control_item,
+                    format!("对面有{}名英雄具备指向性控制", threats.control),
+                ));
+            } else if threats.recovery >= 2 {
+                let key = if support || fits("spirit_vessel") {
+                    "spirit_vessel"
+                } else {
+                    "skadi"
+                };
+                if (support || fits(key)) && valid(key) {
+                    choice = Some((
+                        key,
+                        format!("对面有{}名英雄具备治疗或高回复技能", threats.recovery),
+                    ));
+                }
+            }
+        }
+        if choice.is_none() && clock >= 600 && magic >= 2 && magic > physical {
             let key = if support {
                 "glimmer_cape"
             } else {
                 "black_king_bar"
             };
-            if valid(key)
-                && (support
-                    || hero.item_progression.core.iter().any(|k| k == key)
-                    || (regular && stats.iter().any(|x| x.item == key && x.games >= 10)))
-            {
+            if valid(key) && (support || fits(key)) {
                 choice = Some((key, format!("已知对面有{magic}名英雄各有多个魔法伤害技能")));
             }
         }
-        if clock >= 600 && physical >= 2 && physical > magic {
+        if choice.is_none() && clock >= 600 && physical >= 2 && physical > magic {
             let armor = |key: &str| matches!(key, "blade_mail" | "shivas_guard" | "assault");
             let candidate = if support {
                 // Solar Crest already contains Pavise. Never recommend its component again.
@@ -242,6 +263,10 @@ impl GameContext {
         let item = store.item(key).unwrap();
         let cost = item.cost.unwrap();
         let action = match key {
+            "skadi" if threats.recovery >= 2 => "用普攻压低目标的生命恢复",
+            "black_king_bar" if threats.control >= 2 => {
+                "预计要吃控制时提前开，仍要避开能穿透减益免疫的技能"
+            }
             "blade_mail" if physical >= 2 && physical > magic => "补护甲，进场被集火时可以开反伤",
             _ => purpose(key, support).unwrap(),
         };
