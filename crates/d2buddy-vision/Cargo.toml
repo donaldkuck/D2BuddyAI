@@ -3,20 +3,21 @@ name = "d2buddy-vision"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Optional local screen-perception plugin: on-question screenshot -> minimap CV summary (local only)"
+description = "Dota 2 window perception via local analysis or an optional vision model"
 
 [features]
 default = []
 vision = ["capture"]
-capture = ["dep:xcap", "dep:reqwest", "dep:base64"]
+capture = ["dep:xcap", "dep:reqwest", "dep:base64", "dep:futures-util"]
 
 [dependencies]
+futures-util = { workspace = true, optional = true }
 base64 = { version = "0.22", optional = true }
 image = "0.25"
 serde.workspace = true
 serde_json.workspace = true
 
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 xcap = { version = "0.3", optional = true }
 
 [dev-dependencies]

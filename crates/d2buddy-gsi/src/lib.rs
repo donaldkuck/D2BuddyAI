@@ -7,8 +7,7 @@
 //! 正常对局下 GSI 拿不到战争迷雾与敌方实时出装，这是设计上的已知局限
 //! （由可选的 d2buddy-vision 通道 B 在 Phase 3 补齐）。
 //!
-//! 注意：当前结构体字段基于 Valve 公开的 GSI 规范编写，全部字段宽容可选、
-//! 未知字段忽略。Sprint 0 待办：抓一份真实对局推送存为 fixture 后复核字段。
+//! 玩家视角字段用本地人机局脱敏样本验证，见 tests/fixtures/bot_pregame.json。
 
 use anyhow::{Context, Result};
 use axum::{extract::State, http::StatusCode, routing::{get, post}, Router};
@@ -47,6 +46,10 @@ pub struct GsiMap {
     #[serde(default)]
     pub clock_time: Option<i64>,
     #[serde(default)]
+    pub radiant_score: Option<i32>,
+    #[serde(default)]
+    pub dire_score: Option<i32>,
+    #[serde(default)]
     pub daytime: Option<bool>,
     #[serde(default)]
     pub nightstime: Option<bool>,
@@ -82,7 +85,7 @@ pub struct GsiPlayer {
     pub gold_unreliable: Option<i32>,
     /// 队伍表示在不同版本可能是字符串（"radiant"）或数字（2/3），
     /// 用宽容类型避免类型不匹配导致整帧解析失败，上层再归一化。
-    #[serde(default)]
+    #[serde(default, alias = "team_name")]
     pub team: Option<serde_json::Value>,
 }
 
@@ -134,7 +137,7 @@ pub fn normalize_team(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AbilitySlot {
     #[serde(default)]
     pub name: Option<String>,
@@ -144,9 +147,15 @@ pub struct AbilitySlot {
     pub cooldown: Option<i32>,
     #[serde(default)]
     pub ultimate: Option<bool>,
+    #[serde(default)]
+    pub can_cast: Option<bool>,
+    #[serde(default)]
+    pub passive: Option<bool>,
+    #[serde(default)]
+    pub ability_active: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ItemSlot {
     #[serde(default)]
     pub name: Option<String>,
@@ -154,6 +163,10 @@ pub struct ItemSlot {
     pub cooldown: Option<i32>,
     #[serde(default)]
     pub charges: Option<i32>,
+    #[serde(default)]
+    pub can_cast: Option<bool>,
+    #[serde(default)]
+    pub passive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -188,7 +201,7 @@ pub struct GsiHero {
     /// `ability0`..`abilityN`，含大招标记。
     #[serde(default)]
     pub abilities: BTreeMap<String, AbilitySlot>,
-    /// `item0`..`item5` 物品栏，`item6`..`item8` 背包，`neutral0` 中立物品。
+    /// 玩家视角的 slot0..8、teleport0、neutral0 等槽位，兼容旧样本的 item0..8。
     #[serde(default)]
     pub items: BTreeMap<String, ItemSlot>,
 }
@@ -199,8 +212,9 @@ impl GsiHero {
     /// 可直接与 `d2buddy-meta` 的 `valid_items` 白名单比较。
     pub fn owned_items(&self) -> Vec<String> {
         self.items
-            .values()
-            .filter_map(|slot| slot.name.as_deref())
+            .iter()
+            .filter(|(key, _)| !key.starts_with("stash") && !key.starts_with("preserved_neutral"))
+            .filter_map(|(_, slot)| slot.name.as_deref())
             .map(normalize_item_name)
             .filter(|n| !n.is_empty() && n != "empty")
             .collect()
@@ -233,12 +247,35 @@ pub struct GsiPayload {
 }
 
 pub fn parse_payload(bytes: &[u8]) -> Result<GsiPayload> {
-    serde_json::from_slice(bytes).context("parse GSI payload")
+    let mut payload: GsiPayload = serde_json::from_slice(bytes).context("parse GSI payload")?;
+    // 玩家视角的槽位与 hero 同级。仅接收单个有效槽位，避免观战的 team2/team3
+    // 或新增的非槽位字段影响整帧。保留旧版嵌套字段作为回退。
+    fn read_slots<T: serde::de::DeserializeOwned>(
+        value: Option<serde_json::Value>,
+        slots: &mut BTreeMap<String, T>,
+    ) {
+        if let Some(serde_json::Value::Object(map)) = value {
+            for (key, value) in map {
+                if value.get("name").is_some() {
+                    if let Ok(slot) = serde_json::from_value(value) {
+                        slots.insert(key, slot);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(hero) = &mut payload.hero {
+        read_slots(payload.extra.remove("items"), &mut hero.items);
+        read_slots(payload.extra.remove("abilities"), &mut hero.abilities);
+    }
+    Ok(payload)
 }
 
 /// 草稿部分的变更指纹：相同选人重复推送时指纹不变，选人变更时指纹变化。
 pub fn draft_fingerprint(payload: &GsiPayload) -> Option<String> {
-    payload.draft.as_ref().map(|d| d.to_string())
+    payload.draft.as_ref()
+        .filter(|d| !d.as_object().is_some_and(|m| m.is_empty()))
+        .map(|d| d.to_string())
 }
 
 /// 结构化草稿信息（从原始 draft JSON 提取英雄序列）。
@@ -323,6 +360,11 @@ pub async fn serve(addr: SocketAddr, tx: mpsc::Sender<GsiPayload>) -> Result<()>
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind GSI listener on {addr}"))?;
+    serve_bound(listener,tx).await
+}
+
+/// 使用已绑定的监听器，让调用方在端口占用时决定是否重试。
+pub async fn serve_bound(listener: tokio::net::TcpListener, tx: mpsc::Sender<GsiPayload>) -> Result<()> {
     axum::serve(listener, build_router(tx))
         .await
         .context("GSI server stopped with error")?;
@@ -332,20 +374,30 @@ pub async fn serve(addr: SocketAddr, tx: mpsc::Sender<GsiPayload>) -> Result<()>
 /// 生成 Valve GSI 配置文件内容。把返回值写入 Dota 2 配置目录下的
 /// `gamestate_integration_d2buddy.cfg` 后重启游戏即可开始推送。
 pub fn cfg_content(port: u16) -> String {
-    format!(
-        "\"Dota 2 Game State Integration v1.0\"\n\
-         {{\n\
-         \x20 \"uri\" \"http://127.0.0.1:{port}\"\n\
-         \x20 \"timeout\" \"5.0\"\n\
-         \x20 \"buffer\" \"0.1\"\n\
-         \x20 \"throttle\" \"0.5\"\n\
-         \x20 \"heartbeating\" \"true\"\n\
-         \x20 \"auth\"\n\
-         \x20 {{\n\
-         \x20\x20 \"token\" \"d2buddy\"\n\
-         \x20 }}\n\
-         }}\n"
-    )
+    format!(r#""Dota 2 Game State Integration v1.0"
+{{
+ "uri" "http://127.0.0.1:{port}"
+ "timeout" "5.0"
+ "buffer" "0.1"
+ "throttle" "0.5"
+ "heartbeat" "3.0"
+ "data"
+ {{
+  "provider" "1"
+  "map" "1"
+  "player" "1"
+  "hero" "1"
+  "abilities" "1"
+  "items" "1"
+  "draft" "1"
+  "buildings" "1"
+ }}
+ "auth"
+ {{
+  "token" "d2buddy"
+ }}
+}}
+"#)
 }
 
 const DOTA_APP_ID: &str = "570";
@@ -427,7 +479,7 @@ pub fn parse_appmanifest_installdir(text: &str) -> Option<String> {
 }
 
 fn cfg_path_for_install(install_root: &std::path::Path) -> PathBuf {
-    install_root.join("game/dota/cfg").join(GSI_CFG_NAME)
+    install_root.join("game/dota/cfg/gamestate_integration").join(GSI_CFG_NAME)
 }
 
 fn push_unique(paths: &mut Vec<PathBuf>, p: PathBuf) {
@@ -534,6 +586,28 @@ mod tests {
     }"#;
 
     #[test]
+    fn reads_live_bot_player_and_top_level_slots() {
+        let p = parse_payload(include_bytes!("../tests/fixtures/bot_pregame.json")).unwrap();
+        let player = p.player.as_ref().unwrap();
+        assert_eq!(normalize_team(player.team.as_ref().unwrap()).as_deref(), Some("radiant"));
+        assert_eq!(player.gold, Some(540));
+        assert_eq!(draft_fingerprint(&p), None);
+        let hero = p.hero.as_ref().unwrap();
+        assert_eq!(hero.owned_items(), ["tpscroll"]);
+        assert_eq!(hero.items["teleport0"].charges, Some(1));
+        assert_eq!(hero.abilities["ability1"].name.as_deref(), Some("obsidian_destroyer_astral_imprisonment"));
+    }
+
+    #[test]
+    fn ignores_inactive_storage_and_isolates_bad_slots() {
+        let p = parse_payload(br#"{"hero":{}, "items":{
+            "slot0":{"name":"item_boots"}, "slot1":{"name":"item_test","charges":"?"},
+            "stash0":{"name":"item_blink"}, "preserved_neutral6":{"name":"item_test"}
+        }}"#).unwrap();
+        assert_eq!(p.hero.unwrap().owned_items(), ["boots"]);
+    }
+
+    #[test]
     fn parses_sample_payload() {
         let p = parse_payload(SAMPLE_JSON.as_bytes()).unwrap();
         let map = p.map.as_ref().unwrap();
@@ -619,8 +693,8 @@ mod tests {
         )
         .unwrap();
         let paths = find_dota_cfg_paths(&[root.clone()]);
-        let expect_root = root.join("steamapps/common/dota 2 beta/game/dota/cfg/gamestate_integration_d2buddy.cfg");
-        let expect_lib = lib2.join("steamapps/common/dota 2 beta/game/dota/cfg/gamestate_integration_d2buddy.cfg");
+        let expect_root = root.join("steamapps/common/dota 2 beta/game/dota/cfg/gamestate_integration/gamestate_integration_d2buddy.cfg");
+        let expect_lib = lib2.join("steamapps/common/dota 2 beta/game/dota/cfg/gamestate_integration/gamestate_integration_d2buddy.cfg");
         assert!(paths.contains(&expect_root), "paths={paths:?}");
         assert!(paths.contains(&expect_lib), "paths={paths:?}");
         let _ = std::fs::remove_dir_all(&base);
@@ -649,8 +723,14 @@ mod tests {
     #[test]
     fn cfg_content_has_uri_and_token() {
         let cfg = cfg_content(3000);
+        assert_eq!(cfg, include_str!("../../../examples/gamestate_integration_d2buddy.cfg"));
         assert!(cfg.contains("http://127.0.0.1:3000"));
         assert!(cfg.contains("d2buddy"));
+        assert!(cfg.contains(r#""heartbeat" "3.0""#));
+        for key in ["provider", "map", "player", "hero", "abilities", "items", "draft", "buildings"] {
+            assert!(cfg.contains(&format!(r#""{key}" "1""#)));
+        }
+        assert!(cfg_content(31057).contains("http://127.0.0.1:31057"));
         assert!(cfg.contains("\"throttle\" \"0.5\""));
     }
 
@@ -658,4 +738,35 @@ mod tests {
     fn bad_json_is_error() {
         assert!(parse_payload(b"not json").is_err());
     }
+}
+
+pub mod recording;
+
+#[derive(Debug, Deserialize)]
+pub struct BuildingHealth {
+    pub health: u32,
+    pub max_health: u32,
+}
+
+impl GsiPayload {
+    /// 只返回本帧有明确血量的建筑。缺失不能推断为已摧毁。
+    pub fn buildings(&self) -> impl Iterator<Item = (&str, &str, BuildingHealth)> {
+        self.extra.get("buildings").and_then(|v| v.as_object()).into_iter().flatten()
+            .flat_map(|(team, entries)| {
+                entries.as_object().into_iter().flatten().filter_map(move |(name, entry)| {
+                    let hp = BuildingHealth::deserialize(entry).ok()?;
+                    (hp.max_health > 0 && hp.health <= hp.max_health)
+                        .then_some((team.as_str(), name.as_str(), hp))
+                })
+            })
+    }
+}
+
+#[test]
+fn demo_buildings_skip_incomplete_entries() {
+    let frame = parse_payload(br#"{"buildings":{"radiant":{"dota_goodguys_tower1_mid":{"health":1800,"max_health":1800},"unknown":{"health":0}}}}"#).unwrap();
+    let mut entries = frame.buildings();
+    let (team, name, hp) = entries.next().unwrap();
+    assert_eq!((team, name, hp.health, hp.max_health), ("radiant", "dota_goodguys_tower1_mid", 1800, 1800));
+    assert!(entries.next().is_none());
 }

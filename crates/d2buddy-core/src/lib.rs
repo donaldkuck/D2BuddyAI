@@ -9,8 +9,10 @@
 //! 待办（后续里程碑）：神符/肉山窗口提醒需要用 `meta` 的 `global_constants`
 //! 做时钟窗口判断；BP 结构化解析依赖 Sprint 0 的真实 GSI 草稿样本。
 
+mod status;
+pub use status::HeroStatus;
 use d2buddy_gsi::{draft_fingerprint, normalize_game_mode, normalize_team, parse_draft, GsiPayload};
-use d2buddy_meta::HeroMeta;
+use d2buddy_meta::{HeroMeta, Lane, LaneProfile};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -21,15 +23,21 @@ pub const STATE_POST_GAME: &str = "DOTA_GAMERULES_STATE_POST_GAME";
 /// 从一帧 GSI 推送提炼出的规范化快照（差分计算的输入）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameSnapshot {
+    /// 仅在进程内用于识别换局，不能进入教练摘要。
+    pub match_id: Option<String>,
     pub clock_time: Option<i64>,
+    /// 两队记分板击杀数，顺序为天辉、夜魇。缺失的比分不能当作零。
+    pub team_scores: Option<[i32; 2]>,
     pub game_state: Option<String>,
     pub hero_name: Option<String>,
     pub hero_level: Option<i32>,
     pub alive: Option<bool>,
+    pub status: HeroStatus,
     pub kills: Option<i32>,
     pub deaths: Option<i32>,
     pub assists: Option<i32>,
     pub last_hits: Option<i32>,
+    pub denies: Option<i32>,
     pub gpm: Option<i32>,
     pub xpm: Option<i32>,
     pub gold: Option<i32>,
@@ -59,15 +67,25 @@ impl From<&GsiPayload> for GameSnapshot {
         let hero = p.hero.as_ref();
         let player = p.player.as_ref();
         Self {
+            match_id: p
+                .map
+                .as_ref()
+                .and_then(|m| m.matchid.clone())
+                .filter(|id| !id.is_empty() && id != "0"),
             clock_time: p.map.as_ref().and_then(|m| m.clock_time.or(m.game_time)),
+            team_scores: p.map.as_ref().and_then(|m| {
+                Some([m.radiant_score.filter(|v| *v >= 0)?, m.dire_score.filter(|v| *v >= 0)?])
+            }),
             game_state: p.map.as_ref().and_then(|m| m.game_state.clone()),
             hero_name: hero.and_then(|h| h.name.clone()),
             hero_level: hero.and_then(|h| h.level),
             alive: hero.and_then(|h| h.alive),
+            status: hero.map(HeroStatus::from).unwrap_or_default(),
             kills: player.and_then(|pl| pl.kills).or_else(|| hero.and_then(|h| h.kills)),
             deaths: player.and_then(|pl| pl.deaths).or_else(|| hero.and_then(|h| h.deaths)),
             assists: player.and_then(|pl| pl.assists).or_else(|| hero.and_then(|h| h.assists)),
-            last_hits: player.and_then(|pl| pl.last_hits),
+            last_hits: player.and_then(|pl| pl.last_hits).filter(|n| *n >= 0),
+            denies: player.and_then(|pl| pl.denies).filter(|n| *n >= 0),
             gpm: player.and_then(|pl| pl.gpm),
             xpm: player.and_then(|pl| pl.xpm),
             gold: player.and_then(|pl| pl.gold),
@@ -111,10 +129,14 @@ pub enum GameEvent {
     ItemAcquired { item: String },
     /// 击杀数增加。
     Kill { kills: i32 },
+    /// 20 秒内观察到至少两次助攻，不代表团战已结束。
+    AssistChain,
     /// 英雄阵亡瞬间（alive: true -> false 或 deaths 增加）。
     HeroDied,
     /// 英雄复活。
     HeroRespawned,
+    /// 连续观测到同一已学大招从冷却中转为可施放。
+    UltimateReady { ability: String },
     /// 游戏阶段切换（如进入 POST_GAME 触发赛后复盘）。
     GameStateChanged { from: String, to: String },
 }
@@ -126,9 +148,10 @@ impl GameEvent {
             GameEvent::DraftChanged => EventKind::Draft,
             GameEvent::HeroLevelUp { .. } => EventKind::LevelUp,
             GameEvent::ItemAcquired { .. } => EventKind::ItemAcquired,
-            GameEvent::Kill { .. } => EventKind::Kill,
+            GameEvent::Kill { .. } | GameEvent::AssistChain => EventKind::Kill,
             GameEvent::HeroDied => EventKind::Death,
             GameEvent::HeroRespawned => EventKind::Respawn,
+            GameEvent::UltimateReady { .. } => EventKind::UltimateReady,
             GameEvent::GameStateChanged { .. } => EventKind::GameState,
         }
     }
@@ -142,6 +165,7 @@ pub enum EventKind {
     Kill,
     Death,
     Respawn,
+    UltimateReady,
     GameState,
 }
 
@@ -190,6 +214,28 @@ pub fn diff(prev: &GameSnapshot, next: &GameSnapshot) -> Vec<GameEvent> {
         }
     }
 
+    // 放在击杀、阵亡、升级等事件之后。首帧、换英雄、刚学技能、复活、缺蓝均不触发。
+    if prev.game_state == next.game_state
+        && next.game_state.as_deref() == Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS")
+        && prev.hero_name == next.hero_name
+        && next.hero_name.is_some()
+        && prev.alive == Some(true)
+        && next.alive == Some(true)
+        && next.status.health_pct.is_some_and(|hp| hp > 25)
+    {
+        if let Some(name) = next.status.ready_ultimate() {
+            if prev.status.abilities.iter().any(|slot| {
+                slot.name.as_deref() == Some(name)
+                    && slot.ultimate == Some(true)
+                    && slot.level.is_some_and(|level| level > 0)
+                    && slot.cooldown.is_some_and(|cd| cd > 0)
+            }) {
+                events.push(GameEvent::UltimateReady {
+                    ability: name.into(),
+                });
+            }
+        }
+    }
     events
 }
 
@@ -205,6 +251,7 @@ pub struct TriggerConfig {
     /// 阵亡复盘冷却 ≥ 120s。
     pub death_cooldown: Duration,
     pub respawn_cooldown: Duration,
+    pub ultimate_cooldown: Duration,
     pub game_state_cooldown: Duration,
     /// 全局最小间隔 ≥ 25s（任意两次教练输出之间）。
     pub global_min_interval: Duration,
@@ -219,6 +266,7 @@ impl Default for TriggerConfig {
             kill_cooldown: Duration::from_secs(90),
             death_cooldown: Duration::from_secs(120),
             respawn_cooldown: Duration::from_secs(90),
+            ultimate_cooldown: Duration::from_secs(120),
             game_state_cooldown: Duration::ZERO,
             global_min_interval: Duration::from_secs(25),
         }
@@ -234,6 +282,7 @@ impl TriggerConfig {
             EventKind::Kill => self.kill_cooldown,
             EventKind::Death => self.death_cooldown,
             EventKind::Respawn => self.respawn_cooldown,
+            EventKind::UltimateReady => self.ultimate_cooldown,
             EventKind::GameState => self.game_state_cooldown,
         }
     }
@@ -247,6 +296,7 @@ impl TriggerConfig {
             kill_cooldown: Duration::ZERO,
             death_cooldown: Duration::ZERO,
             respawn_cooldown: Duration::ZERO,
+            ultimate_cooldown: Duration::ZERO,
             game_state_cooldown: Duration::ZERO,
             global_min_interval: Duration::ZERO,
         }
@@ -301,6 +351,8 @@ impl TriggerFilter {
 pub struct StateMachine {
     prev: Option<GameSnapshot>,
     filter: TriggerFilter,
+    advisor: PeriodicAdvisor,
+    last_assist: Option<i64>,
 }
 
 impl StateMachine {
@@ -308,15 +360,131 @@ impl StateMachine {
         Self {
             prev: None,
             filter: TriggerFilter::new(config),
+            advisor: PeriodicAdvisor::new(),
+            last_assist: None,
         }
     }
 
     pub fn ingest(&mut self, snapshot: GameSnapshot, now: Instant) -> Vec<GameEvent> {
+        self.ingest_if(snapshot, now, |_| true)
+    }
+
+    /// 不打算讲解的事件仍参与差分，但不占用下一次提示的冷却。
+    pub fn ingest_if(
+        &mut self,
+        snapshot: GameSnapshot,
+        now: Instant,
+        select: impl FnMut(&GameEvent) -> bool,
+    ) -> Vec<GameEvent> {
         let Some(prev) = self.prev.replace(snapshot.clone()) else {
             return Vec::new();
         };
-        let raw = diff(&prev, &snapshot);
+        // 赛后帧也可能携带整场累计的等级、击杀和死亡差异。只复盘一次，
+        // 不让最后一次局内提醒的冷却吞掉结算事件。
+        if snapshot.game_state.as_deref() == Some(STATE_POST_GAME) {
+            if prev.game_state.as_deref() == Some(STATE_POST_GAME) {
+                return Vec::new();
+            }
+            return vec![GameEvent::GameStateChanged {
+                from: prev.game_state.unwrap_or_default(),
+                to: STATE_POST_GAME.into(),
+            }];
+        }
+        if starts_new_match(&prev, &snapshot) {
+            self.filter = TriggerFilter::new(self.filter.config.clone());
+            self.advisor = PeriodicAdvisor::new();
+            self.last_assist = None;
+            return Vec::new();
+        }
+        let mut raw = diff(&prev, &snapshot);
+        // 赛前第一批物品槽可能比英雄名晚到。初始回城卷只更新持有和冷却，
+        // 不触发购买指导，也不占用真正的装备或开局提醒的冷却。
+        if snapshot.game_state.as_deref() == Some("DOTA_GAMERULES_STATE_PRE_GAME") {
+            raw.retain(|e| !matches!(e, GameEvent::ItemAcquired { item } if item == "tpscroll"));
+        }
+        if snapshot.alive == Some(false) || raw.contains(&GameEvent::HeroDied) {
+            self.last_assist = None;
+            raw.retain(|e| *e == GameEvent::HeroDied);
+        } else if raw.iter().any(|e| matches!(e, GameEvent::Kill { .. })) {
+            self.last_assist = None;
+            // 同一帧升级或拿到物品时先讲交战决策。
+            raw.sort_by_key(|e| !matches!(e, GameEvent::Kill { .. }));
+        } else if self.assist_chain(&prev, &snapshot) {
+            raw.insert(0, GameEvent::AssistChain);
+        }
+        raw.retain(select);
         self.filter.filter(raw, now)
+    }
+
+    fn assist_chain(&mut self, prev: &GameSnapshot, next: &GameSnapshot) -> bool {
+        let last = self.last_assist.take();
+        let (Some(t0), Some(t), Some(a0), Some(a)) =
+            (prev.clock_time, next.clock_time, prev.assists, next.assists)
+        else {
+            return false;
+        };
+        if prev.hero_name.is_none()
+            || prev.hero_name != next.hero_name
+            || prev.alive != Some(true)
+            || next.alive != Some(true)
+            || prev.game_state != next.game_state
+            || next.game_state.as_deref() != Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS")
+            || t0 < 0
+            || t < t0
+            || t - t0 > 20
+            || a0 < 0
+            || a < a0
+        {
+            return false;
+        }
+        let recent = last.filter(|&s| (0..=20).contains(&(t - s)));
+        if a > a0 && (a - a0 >= 2 || recent.is_some()) {
+            return true;
+        }
+        self.last_assist = if a > a0 { Some(t) } else { recent };
+        false
+    }
+
+    /// 周期提醒和事件共享全局间隔。被冷却挡下时不消费目标窗口。
+    pub fn periodic(&mut self, now: Instant, benchmark: Option<f64>) -> Option<String> {
+        self.periodic_with_lane(now, benchmark, None)
+    }
+
+    pub fn periodic_with_lane(
+        &mut self,
+        now: Instant,
+        benchmark: Option<f64>,
+        lane: Option<(Lane, &LaneProfile)>,
+    ) -> Option<String> {
+        self.periodic_with_practice(now, benchmark, lane, || None)
+    }
+
+    /// 训练提示排在目标和经济之后，仅在允许播报时生成，避免消费冷却期内的练习。
+    pub fn periodic_with_practice(
+        &mut self,
+        now: Instant,
+        benchmark: Option<f64>,
+        lane: Option<(Lane, &LaneProfile)>,
+        practice: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if self
+            .filter
+            .last_any
+            .is_some_and(|t| now.duration_since(t) < self.filter.config.global_min_interval)
+        {
+            return None;
+        }
+        let message = self
+            .advisor
+            .check_with_lane(self.prev.as_ref()?, benchmark, lane)
+            .or_else(practice)?;
+        self.filter.last_any = Some(now);
+        Some(message)
+    }
+
+    /// 快速掉血有独立限频。发出后普通事件仍须等完全局间隔。
+    pub fn note_urgent(&mut self, now: Instant) {
+        self.filter.last_any = Some(now);
     }
 
     pub fn last_snapshot(&self) -> Option<&GameSnapshot> {
@@ -324,12 +492,28 @@ impl StateMachine {
     }
 }
 
+pub fn starts_new_match(prev: &GameSnapshot, next: &GameSnapshot) -> bool {
+    let old = prev.game_state.as_deref();
+    let new = next.game_state.as_deref();
+    matches!((&prev.match_id, &next.match_id), (Some(a), Some(b)) if a != b)
+        || (old == Some(STATE_POST_GAME) && new.is_some() && new != old)
+        || (old == Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS")
+            && matches!(
+                new,
+                Some(STATE_HERO_SELECTION | "DOTA_GAMERULES_STATE_PRE_GAME")
+            ))
+}
+
 /// 上下文压缩：把快照提炼为一句话高密度摘要（含可选的 meta 英雄信息）。
 /// 输出将同时用于文本调试、喂给 LLM 以及（Phase 2）注入实时语音会话。
 pub fn summarize(snapshot: &GameSnapshot, hero_meta: Option<&HeroMeta>) -> String {
     let clock = snapshot
         .clock_time
-        .map(|s| format!("{}:{:02}", s / 60, s.rem_euclid(60)))
+        .map(|s| {
+            let sign = if s < 0 { "-" } else { "" };
+            let secs = s.unsigned_abs();
+            format!("{sign}{}:{:02}", secs / 60, secs % 60)
+        })
         .unwrap_or_else(|| "??:??".into());
     let hero = snapshot.hero_name.as_deref().unwrap_or("未知英雄");
     let display = hero_meta
@@ -347,9 +531,19 @@ pub fn summarize(snapshot: &GameSnapshot, hero_meta: Option<&HeroMeta>) -> Strin
         snapshot.items.join(", ")
     };
     let mut text = format!(
-        "[{clock}] {display} {level}级 KDA {kda} GPM {} 装备: {items}",
-        snapshot.gpm.map_or("?".into(), |g| g.to_string())
+        "[{clock}] {display} {level}级 KDA {kda} GPM {} 当前金币 {} 装备: {items}",
+        snapshot.gpm.map_or("?".into(), |g| g.to_string()),
+        snapshot.gold.map_or("?".into(), |g| g.to_string())
     );
+    if snapshot.hero_name.is_some() || snapshot.alive.is_some() {
+        text.push_str(&format!(" 状态: {}", snapshot.status.describe(snapshot.alive)));
+    }
+    if let Some(lh) = snapshot.last_hits {
+        text.push_str(&format!(" 补刀{lh}"));
+    }
+    if let Some(denies) = snapshot.denies {
+        text.push_str(&format!(" 反补{denies}"));
+    }
     if !snapshot.draft_team2_picks.is_empty()
         || !snapshot.draft_team3_picks.is_empty()
         || !snapshot.draft_bans.is_empty()
@@ -373,14 +567,7 @@ pub fn summarize(snapshot: &GameSnapshot, hero_meta: Option<&HeroMeta>) -> Strin
         }
         text.push_str(&format!(" 阵容:{} ", parts.join(" ")));
     }
-    if let Some(meta) = hero_meta {
-        if let Some(wr) = meta.win_rate {
-            text.push_str(&format!(" meta={}级胜率{:.1}%", meta.tier.as_deref().unwrap_or("?"), wr * 100.0));
-        }
-        if !meta.recent_change.is_empty() {
-            text.push_str(&format!(" 本patch变更: {}", meta.recent_change));
-        }
-    }
+    // 旧的手填胜率、梯队和变更没有样本日期或补丁依据。统计由上层按模式单独提供。
     text
 }
 
@@ -412,11 +599,11 @@ pub fn objective_countdowns(clock: i64) -> ObjectiveTimers {
     }
 }
 
-/// 周期性时机顾问：没事件时按目标窗口与经济节奏主动给出「该干嘛」的提醒。
-/// 冷却按游戏时钟（至少间隔 120 秒），避免与事件提醒叠加刷屏。
+/// 目标与经济提示分别去重，避免 5:00 的经济提示挡住 6:40 的智慧之龛。
 #[derive(Debug, Clone, Default)]
 pub struct PeriodicAdvisor {
-    last_alert_clock: Option<i64>,
+    last_objective: Option<i64>,
+    last_economy: Option<i64>,
 }
 
 impl PeriodicAdvisor {
@@ -424,64 +611,98 @@ impl PeriodicAdvisor {
         Self::default()
     }
 
-    fn mark(&mut self, clock: i64, desc: String) -> Option<String> {
-        self.last_alert_clock = Some(clock);
-        Some(desc)
+    pub fn check(
+        &mut self,
+        snap: &GameSnapshot,
+        bench_gold_per_min: Option<f64>,
+    ) -> Option<String> {
+        self.check_with_lane(snap, bench_gold_per_min, None)
     }
 
-    /// 检查当前快照是否到了该提醒的时机，返回提醒描述（给 prompt 当事件说明）。
-    pub fn check(&mut self, snap: &GameSnapshot, bench_gold_per_min: Option<f64>) -> Option<String> {
+    fn check_with_lane(
+        &mut self,
+        snap: &GameSnapshot,
+        bench_gold_per_min: Option<f64>,
+        lane: Option<(Lane, &LaneProfile)>,
+    ) -> Option<String> {
         let clock = snap.clock_time?;
-        if snap.game_state.as_deref() != Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS") {
+        if snap.game_state.as_deref() != Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS")
+            || snap.alive != Some(true)
+            || clock < 0
+        {
             return None;
         }
-        if let Some(last) = self.last_alert_clock {
-            if clock - last < 120 {
+        let critical = snap.status.health_pct.is_some_and(|hp| hp <= 25);
+        let timers = objective_countdowns(clock);
+        if self.last_objective.is_none_or(|t| clock - t >= 120) {
+            let objective = if timers.tormentor_first_sec.is_some_and(|t| t <= 30) {
+                Some("折磨者首刷临近，先看队友能否集结，别单打".to_string())
+            } else if timers.wisdom_sec <= 20 {
+                Some(format!(
+                    "智慧之龛还有{}秒，提醒附近队友看视野再拿",
+                    timers.wisdom_sec
+                ))
+            } else {
+                None
+            };
+            if let Some(message) = objective {
+                self.last_objective = Some(clock);
+                return Some(if critical {
+                    format!("{message}。自己血量低，留在能接应的位置，别单独探路")
+                } else {
+                    message
+                });
+            }
+        }
+        if clock < 300
+            || clock % 300 > 15
+            || critical
+            || self.last_economy.is_some_and(|t| clock - t < 120)
+            || snap.game_mode.as_deref() == Some("turbo")
+        {
+            return None;
+        }
+
+        // 前期优先处理直接看得见的等级问题。总体 GPM 没有同分钟、同位置或同段位口径。
+        let message = if clock < 600 && matches!(snap.hero_level, Some(1 | 2)) {
+            format!(
+                "已到5分钟，只有{}级，跟队友去安全兵线吃经验，别单独深入",
+                snap.hero_level?
+            )
+        } else if let Some((lane, profile)) = lane.filter(|_| clock <= 615) {
+            // 只有同英雄、玩家指定的分工、同一时间点才能比较。辅助没有补刀目标。
+            if lane.support() || snap.status.health_pct.is_none() || snap.hero_level.is_none() {
                 return None;
             }
-        }
-        let timers = objective_countdowns(clock);
-        if let Some(t) = timers.tormentor_first_sec {
-            if t <= 30 {
-                return self.mark(
-                    clock,
-                    "折磨者首刷临近（15:00），看看要不要提前集结决定打还是放".into(),
-                );
+            let benchmark = if clock < 600 {
+                &profile.lh5
+            } else {
+                &profile.lh10
+            };
+            let benchmark = benchmark.as_ref()?;
+            let hits = snap.last_hits.filter(|&n| n >= 0 && n < benchmark.lower)?;
+            format!(
+                "约{}分钟补刀{hits}，同英雄{}职业样本{}场的下四分位为{}。\
+                仅作练习参考。提醒下一波站安全侧，等小兵剩一刀血再补，受压先保经验。别报排名、猜原因或催追数字",
+                clock / 60, lane.label(), profile.games, benchmark.lower
+            )
+        } else {
+            if clock < 600 {
+                return None;
             }
-        }
-        if timers.wisdom_sec <= 20 {
-            return self.mark(
-                clock,
-                "智慧之龛即将激活，提醒附近队友一起吃经验".into(),
-            );
-        }
-        // 每 5 分钟检查经济节奏：明显落后建议先刷，明显领先且有等级建议主动找节奏。
-        if clock >= 300 && clock % 300 <= 15 {
-            if let (Some(gpm), Some(bench)) = (snap.gpm, bench_gold_per_min) {
-                if bench > 0.0 {
-                    let ratio = gpm as f64 / bench;
-                    if ratio < 0.75 {
-                        return self.mark(
-                            clock,
-                            format!(
-                                "当前GPM{gpm}只有同段位中位{bench:.0}的{:.0}%，先专心刷钱补发育，别急着游走送节奏",
-                                ratio * 100.0
-                            ),
-                        );
-                    }
-                    if ratio > 1.25 && snap.hero_level.unwrap_or(0) >= 6 {
-                        return self.mark(
-                            clock,
-                            format!(
-                                "当前GPM{gpm}领先同段位中位{bench:.0}的{:.0}%，可以主动找节奏游走/推进",
-                                ratio * 100.0
-                            ),
-                        );
-                    }
-                }
+            let gpm = snap.gpm.filter(|v| *v > 0)?;
+            let bench = bench_gold_per_min.filter(|v| *v > 0.0)?;
+            let ratio = gpm as f64 / bench;
+            if ratio < 0.75 {
+                format!("当前GPM{gpm}，检查附近是否有没人收的安全兵线可补发育；辅助优先跟队，不抢核心刷钱")
+            } else if ratio > 1.25 && snap.hero_level.is_some_and(|l| l >= 6) {
+                format!("当前GPM{gpm}，检查关键技能和队友位置，条件合适再一起推进")
+            } else {
+                return None;
             }
-        }
-        None
+        };
+        self.last_economy = Some(clock);
+        Some(message)
     }
 }
 
@@ -499,6 +720,16 @@ mod tests {
 
     fn snap(json: &str) -> GameSnapshot {
         GameSnapshot::from(&parse_payload(json.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn scoreboard_needs_two_nonnegative_counts() {
+        let both = snap(r#"{"map":{"radiant_score":10,"dire_score":0}}"#);
+        assert_eq!(both.team_scores, Some([10, 0]));
+        let missing = snap(r#"{"map":{"radiant_score":10}}"#);
+        assert_eq!(missing.team_scores, None);
+        let invalid = snap(r#"{"map":{"radiant_score":10,"dire_score":-1}}"#);
+        assert_eq!(invalid.team_scores, None);
     }
 
     fn base(level: i32, alive: bool, items: &[&str]) -> GameSnapshot {
@@ -552,6 +783,25 @@ mod tests {
         assert!(sm.ingest(base(5, true, &[]), now).is_empty());
         let events = sm.ingest(base(6, true, &["bfury"]), now);
         assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn delayed_starting_scroll_does_not_consume_the_item_cooldown() {
+        let mut sm = StateMachine::new(TriggerConfig::default());
+        let pre = |items: &[&str]| {
+            let mut frame = base(1, true, items);
+            frame.game_state = Some("DOTA_GAMERULES_STATE_PRE_GAME".into());
+            frame.clock_time = Some(-85);
+            frame
+        };
+        let now = Instant::now();
+        sm.ingest(pre(&[]), now);
+        assert!(sm.ingest(pre(&["tpscroll"]), now).is_empty());
+        assert_eq!(sm.last_snapshot().unwrap().items, ["tpscroll"]);
+        assert_eq!(
+            sm.ingest(pre(&["tpscroll", "boots"]), now),
+            [GameEvent::ItemAcquired { item: "boots".into() }]
+        );
     }
 
     #[test]
@@ -641,7 +891,21 @@ mod tests {
     }
 
     #[test]
-    fn summary_mentions_hero_items_and_meta() {
+    fn summary_keeps_countdown_sign_and_available_gold() {
+        for (seconds, clock) in [(-74, "-1:14"), (-9, "-0:09"), (0, "0:00"), (65, "1:05")] {
+            let snapshot = GameSnapshot {
+                clock_time: Some(seconds),
+                gold: Some(600),
+                ..Default::default()
+            };
+            let text = summarize(&snapshot, None);
+            assert!(text.starts_with(&format!("[{clock}]")));
+            assert!(text.contains("当前金币 600"));
+        }
+    }
+
+    #[test]
+    fn summary_uses_hero_name_but_omits_unverified_manual_stats() {
         let s = base(11, true, &["bfury", "manta"]);
         let meta = HeroMeta {
             display_name: "敌法师".into(),
@@ -654,7 +918,7 @@ mod tests {
         assert!(text.contains("敌法师"));
         assert!(text.contains("11级"));
         assert!(text.contains("bfury"));
-        assert!(text.contains("52.4%"), "summary: {text}");
+        assert!(!text.contains("52.4%") && !text.contains("护盾抗性上调"), "{text}");
         assert!(is_core_item(Some(&HeroMeta {
             item_progression: d2buddy_meta::ItemProgression {
                 core: vec!["bfury".into()],

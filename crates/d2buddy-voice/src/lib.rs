@@ -64,6 +64,9 @@ pub struct VoiceConfig {
     /// 人声检测灵敏度（0.0 ~ 1.0）。
     #[serde(default = "default_vad_threshold")]
     pub vad_threshold: f32,
+    /// 连续聆听的句末静音窗口，离线文件识别独立使用 900 毫秒。
+    #[serde(default = "default_endpoint_silence_ms")]
+    pub endpoint_silence_ms: u32,
     /// 触发前保留的预缓冲毫秒数，防止吞字。
     #[serde(default = "default_preroll_ms")]
     pub preroll_buffer_ms: u32,
@@ -90,6 +93,9 @@ fn default_true() -> bool {
 fn default_vad_threshold() -> f32 {
     0.65
 }
+fn default_endpoint_silence_ms() -> u32 {
+    360
+}
 fn default_preroll_ms() -> u32 {
     1500
 }
@@ -104,6 +110,7 @@ impl Default for VoiceConfig {
             trigger_mode: TriggerMode::OpenMicVad,
             provider: VoiceProvider::RealtimeWs,
             vad_threshold: default_vad_threshold(),
+            endpoint_silence_ms: default_endpoint_silence_ms(),
             preroll_buffer_ms: default_preroll_ms(),
             wake_word: String::new(),
             followup_window_sec: default_followup_window(),
@@ -119,6 +126,9 @@ impl VoiceConfig {
     pub fn validate(&self) -> Result<()> {
         if !self.enabled {
             return Ok(());
+        }
+        if !(250..=1500).contains(&self.endpoint_silence_ms) {
+            bail!("voice.endpoint_silence_ms 须在 250 到 1500 毫秒之间");
         }
         match self.trigger_mode {
             TriggerMode::WakeWord if self.wake_word.trim().is_empty() => {
@@ -145,6 +155,16 @@ mod tests {
         assert_eq!(cfg.followup_window_sec, 18);
         assert!((cfg.vad_threshold - 0.65).abs() < f32::EPSILON);
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn listen_endpoint_defaults_and_limits() {
+        let old: VoiceConfig = toml::from_str("vad_threshold = 0.50").unwrap();
+        assert_eq!(old.endpoint_silence_ms, 360);
+        for (ms, valid) in [(249, false), (250, true), (900, true), (1500, true), (1501, false)] {
+            let cfg: VoiceConfig = toml::from_str(&format!("endpoint_silence_ms = {ms}")).unwrap();
+            assert_eq!(cfg.validate().is_ok(), valid, "{ms}ms");
+        }
     }
 
     #[test]

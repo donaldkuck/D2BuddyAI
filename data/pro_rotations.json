@@ -1,0 +1,455 @@
+{
+  "patch": "7.42a",
+  "source": "Valve .dem",
+  "version": 1,
+  "groups": [
+    {
+      "hero": "npc_dota_hero_earth_spirit",
+      "role": "mid",
+      "matches": [
+        {
+          "id": 9115058345,
+          "departure": {
+            "advanced": true,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 3,
+              "ally_other": 6,
+              "samples": 7
+            },
+            "matched_non_visit": {
+              "from_sec": 330,
+              "kills_assists": 0,
+              "last_hits": 4
+            },
+            "outcome": {
+              "from_sec": 378,
+              "kills_assists": 1,
+              "last_hits": 0
+            },
+            "sec": 378
+          },
+          "first_other_sec": 378,
+          "home_seconds": 184,
+          "kills_assists": 2,
+          "lane": "mid",
+          "lh10": 52,
+          "lh5": 27
+        },
+        {
+          "id": 9116908874,
+          "departure": {
+            "advanced": true,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 1,
+              "ally_other": 7,
+              "samples": 8
+            },
+            "matched_non_visit": {
+              "from_sec": 330,
+              "kills_assists": 0,
+              "last_hits": 6
+            },
+            "outcome": {
+              "from_sec": 513,
+              "kills_assists": 2,
+              "last_hits": 7
+            },
+            "sec": 513
+          },
+          "first_other_sec": 519,
+          "home_seconds": 185,
+          "kills_assists": 3,
+          "lane": "mid",
+          "lh10": 53,
+          "lh5": 20
+        },
+        {
+          "id": 9118184445,
+          "departure": {
+            "advanced": true,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 2,
+              "ally_other": 9,
+              "samples": 9
+            },
+            "matched_non_visit": {
+              "from_sec": 490,
+              "kills_assists": 0,
+              "last_hits": 6
+            },
+            "outcome": {
+              "from_sec": 541,
+              "kills_assists": 0,
+              "last_hits": 4
+            },
+            "sec": 541
+          },
+          "first_other_sec": 551,
+          "home_seconds": 191,
+          "kills_assists": 0,
+          "lane": "mid",
+          "lh10": 61,
+          "lh5": 30
+        },
+        {
+          "id": 9118648427,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 260,
+          "kills_assists": 1,
+          "lane": "mid",
+          "lh10": 67,
+          "lh5": 30
+        },
+        {
+          "id": 9124248007,
+          "departure": {
+            "advanced": true,
+            "ally_home": true,
+            "ally_other": false,
+            "controls": {
+              "advanced": 7,
+              "ally_other": 11,
+              "samples": 11
+            },
+            "matched_non_visit": null,
+            "outcome": {
+              "from_sec": 456,
+              "kills_assists": 2,
+              "last_hits": 1
+            },
+            "sec": 456
+          },
+          "first_other_sec": 467,
+          "home_seconds": 179,
+          "kills_assists": 5,
+          "lane": "mid",
+          "lh10": 60,
+          "lh5": 31
+        },
+        {
+          "id": 9124417559,
+          "departure": {
+            "advanced": true,
+            "ally_home": true,
+            "ally_other": true,
+            "controls": {
+              "advanced": 0,
+              "ally_other": 5,
+              "samples": 5
+            },
+            "matched_non_visit": null,
+            "outcome": {
+              "from_sec": 364,
+              "kills_assists": 1,
+              "last_hits": 2
+            },
+            "sec": 364
+          },
+          "first_other_sec": 375,
+          "home_seconds": 132,
+          "kills_assists": 1,
+          "lane": "mid",
+          "lh10": 54,
+          "lh5": 28
+        },
+        {
+          "id": 9125817156,
+          "departure": {
+            "advanced": true,
+            "ally_home": true,
+            "ally_other": true,
+            "controls": {
+              "advanced": 5,
+              "ally_other": 9,
+              "samples": 18
+            },
+            "matched_non_visit": {
+              "from_sec": 310,
+              "kills_assists": 0,
+              "last_hits": 7
+            },
+            "outcome": {
+              "from_sec": 410,
+              "kills_assists": 0,
+              "last_hits": 1
+            },
+            "sec": 410
+          },
+          "first_other_sec": 411,
+          "home_seconds": 266,
+          "kills_assists": 1,
+          "lane": "mid",
+          "lh10": 51,
+          "lh5": 22
+        },
+        {
+          "id": 9126694922,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 233,
+          "kills_assists": 2,
+          "lane": "mid",
+          "lh10": 71,
+          "lh5": 28
+        },
+        {
+          "id": 9130729806,
+          "departure": null,
+          "first_other_sec": 538,
+          "home_seconds": 172,
+          "kills_assists": 4,
+          "lane": "mid",
+          "lh10": 44,
+          "lh5": 22
+        },
+        {
+          "id": 9141497146,
+          "departure": {
+            "advanced": true,
+            "ally_home": true,
+            "ally_other": true,
+            "controls": {
+              "advanced": 9,
+              "ally_other": 11,
+              "samples": 13
+            },
+            "matched_non_visit": {
+              "from_sec": 500,
+              "kills_assists": 0,
+              "last_hits": 9
+            },
+            "outcome": {
+              "from_sec": 362,
+              "kills_assists": 1,
+              "last_hits": 2
+            },
+            "sec": 362
+          },
+          "first_other_sec": 376,
+          "home_seconds": 194,
+          "kills_assists": 4,
+          "lane": "mid",
+          "lh10": 54,
+          "lh5": 29
+        },
+        {
+          "id": 9151480263,
+          "departure": {
+            "advanced": true,
+            "ally_home": false,
+            "ally_other": false,
+            "controls": {
+              "advanced": 8,
+              "ally_other": 13,
+              "samples": 13
+            },
+            "matched_non_visit": null,
+            "outcome": {
+              "from_sec": 541,
+              "kills_assists": 1,
+              "last_hits": 4
+            },
+            "sec": 541
+          },
+          "first_other_sec": 542,
+          "home_seconds": 240,
+          "kills_assists": 2,
+          "lane": "mid",
+          "lh10": 63,
+          "lh5": 33
+        }
+      ]
+    },
+    {
+      "hero": "npc_dota_hero_night_stalker",
+      "role": "off_core",
+      "matches": [
+        {
+          "id": 9106095670,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 227,
+          "kills_assists": 1,
+          "lane": "off",
+          "lh10": 38,
+          "lh5": 12
+        },
+        {
+          "id": 9107528607,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 280,
+          "kills_assists": 3,
+          "lane": "off",
+          "lh10": 54,
+          "lh5": 20
+        },
+        {
+          "id": 9114349973,
+          "departure": {
+            "advanced": false,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 1,
+              "ally_other": 8,
+              "samples": 10
+            },
+            "matched_non_visit": null,
+            "outcome": {
+              "from_sec": 340,
+              "kills_assists": 0,
+              "last_hits": 3
+            },
+            "sec": 340
+          },
+          "first_other_sec": 371,
+          "home_seconds": 188,
+          "kills_assists": 1,
+          "lane": "off",
+          "lh10": 44,
+          "lh5": 17
+        },
+        {
+          "id": 9120913682,
+          "departure": {
+            "advanced": false,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 4,
+              "ally_other": 6,
+              "samples": 11
+            },
+            "matched_non_visit": null,
+            "outcome": {
+              "from_sec": 520,
+              "kills_assists": 0,
+              "last_hits": 3
+            },
+            "sec": 520
+          },
+          "first_other_sec": 530,
+          "home_seconds": 189,
+          "kills_assists": 1,
+          "lane": "off",
+          "lh10": 46,
+          "lh5": 13
+        },
+        {
+          "id": 9123503618,
+          "departure": null,
+          "first_other_sec": 392,
+          "home_seconds": 170,
+          "kills_assists": 2,
+          "lane": "off",
+          "lh10": 51,
+          "lh5": 17
+        },
+        {
+          "id": 9124030710,
+          "departure": null,
+          "first_other_sec": 360,
+          "home_seconds": 20,
+          "kills_assists": 2,
+          "lane": "off",
+          "lh10": 36,
+          "lh5": 17
+        },
+        {
+          "id": 9128092724,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 231,
+          "kills_assists": 3,
+          "lane": "off",
+          "lh10": 45,
+          "lh5": 16
+        },
+        {
+          "id": 9128672997,
+          "departure": {
+            "advanced": false,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 4,
+              "ally_other": 10,
+              "samples": 19
+            },
+            "matched_non_visit": {
+              "from_sec": 400,
+              "kills_assists": 1,
+              "last_hits": 4
+            },
+            "outcome": {
+              "from_sec": 540,
+              "kills_assists": 1,
+              "last_hits": 2
+            },
+            "sec": 540
+          },
+          "first_other_sec": 554,
+          "home_seconds": 246,
+          "kills_assists": 2,
+          "lane": "off",
+          "lh10": 42,
+          "lh5": 18
+        },
+        {
+          "id": 9137334332,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 233,
+          "kills_assists": 3,
+          "lane": "off",
+          "lh10": 43,
+          "lh5": 17
+        },
+        {
+          "id": 9146508213,
+          "departure": {
+            "advanced": true,
+            "ally_home": false,
+            "ally_other": true,
+            "controls": {
+              "advanced": 2,
+              "ally_other": 8,
+              "samples": 11
+            },
+            "matched_non_visit": null,
+            "outcome": {
+              "from_sec": 359,
+              "kills_assists": 0,
+              "last_hits": 2
+            },
+            "sec": 359
+          },
+          "first_other_sec": 369,
+          "home_seconds": 197,
+          "kills_assists": 2,
+          "lane": "off",
+          "lh10": 48,
+          "lh5": 21
+        },
+        {
+          "id": 9150710540,
+          "departure": null,
+          "first_other_sec": null,
+          "home_seconds": 196,
+          "kills_assists": 1,
+          "lane": "off",
+          "lh10": 56,
+          "lh5": 16
+        }
+      ]
+    }
+  ]
+}

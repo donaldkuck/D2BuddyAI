@@ -4,7 +4,7 @@
 //! `scripts/download_local_models.sh` 下载到 `models/`（不进仓库）。
 //! - ASR：SenseVoice int8（中英，非流式整句识别，吃 VAD 切出的完整语句，延迟低）
 //! - VAD：Silero（`models/silero_vad.onnx`）
-//! - TTS：Kokoro int8 multi-lang v1.1（中文女声默认 sid=3 / zf_001）
+//! - TTS：Kokoro multi-lang v1.1（中文女声默认 sid=3 / zf_001）
 //!
 //! 本模块只提供同步阻塞的组件接口（识别/合成/录音/播放均为同步调用）；
 //! 与 LLM 流式输出的编排（边生成边逐句合成）放在上层 app 的 POC 流程里。
@@ -46,13 +46,13 @@ pub struct LocalModels {
     pub kokoro_lexicon: String,
     /// 中文规则 FST（phone/date/number），逗号分隔。
     pub kokoro_rule_fsts: String,
-    /// MeloTTS 中英模型（可选）：存在时默认作为 TTS 后端（内置中文前端，速度优先于 Kokoro）。
+    /// MeloTTS 中英模型（可选）。
     pub melo_model: PathBuf,
     pub melo_tokens: PathBuf,
     pub melo_lexicon: PathBuf,
     pub melo_rule_fsts: String,
     pub melo_available: bool,
-    /// Piper 中文模型（可选）：流式播放默认后端。sherpa v2 移除了内置 espeak
+    /// Piper 中文模型（可选）。sherpa v2 移除了内置 espeak
     /// 前端，合成时需用系统 `espeak-ng` 子进程把文本转音素再注入
     /// `GenerationConfig.phoneme_codepoints`（见 `phonemize_espeak`）。
     pub piper_model: PathBuf,
@@ -248,11 +248,13 @@ pub struct LocalPipeline {
     models: LocalModels,
     recognizer: OfflineRecognizer,
     tts: OfflineTts,
+    // 插话后仍在收尾的合成和下一轮共用同一实例。
+    synth_lock: Mutex<()>,
     vad_threshold: f32,
     tts_sid: i32,
-    /// 实际使用的 TTS 后端："melo" | "kokoro"。
+    /// 实际使用的 TTS 后端："melo" | "kokoro" | "piper"。
     tts_backend: &'static str,
-    /// 合成语速（<1 变慢）：默认值由 --voice-bench 标定定版（Kokoro 1.0 / Melo 0.65），用户无需调。
+    /// 合成语速（<1 变慢）：默认值由 --voice-bench 标定定版（Kokoro 1.15 / Melo 0.65），用户无需调。
     tts_speed: f32,
     pub load_elapsed: Duration,
 }
@@ -293,13 +295,8 @@ fn make_kokoro_tts(models: &LocalModels, num_threads: i32) -> Result<OfflineTts>
 }
 
 impl LocalPipeline {
-    /// `tts_backend_override` 为 None 时默认 Kokoro@1.0（无需用户设置）：
-    /// 语速标定 bench 实测回转字错误率 Kokoro@1.0 为 0.074~0.096，远低于
-    /// Piper@0.8（0.215）与 Melo 各语速（0.19~0.37，真人试听亦反馈 Melo
-    ///“合成语音不清楚”）。Kokoro 合成 RTF≈1.0 边合边播会断流，因此流式
-    /// 播放路径对 Kokoro 走双 worker 并行合成（`synthesize_clauses_parallel`，
-    /// 有效 RTF≈0.5）保证队列领先。传 Some("piper"|"melo"|"kokoro") 可强制指定；
-    /// `prefer_low_latency` 参数保留兼容，当前自动选择不再依赖它。
+    /// 默认使用 Kokoro 1.15。实时播放时在多核设备上增加 ASR 线程，
+    /// 不改变音色、语速和离线转写的线程设置。
     pub fn new(
         models: LocalModels,
         vad_threshold: f32,
@@ -318,7 +315,15 @@ impl LocalPipeline {
         };
         asr_config.model_config.tokens = Some(pstr(&models.sensevoice_tokens));
         asr_config.model_config.provider = Some("cpu".into());
-        asr_config.model_config.num_threads = 4;
+        // Kokoro 在多核机器上提高识别并行度。Piper 用于 CPU 竞争严重的场景，
+        // 此时实测 4 个识别线程比 8 个线程的等待时间短。
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let kokoro = matches!(tts_backend_override, None | Some("kokoro"));
+        asr_config.model_config.num_threads = if prefer_low_latency && kokoro && cores >= 12 {
+            8
+        } else {
+            4
+        };
         let recognizer = OfflineRecognizer::create(&asr_config)
             .context("create SenseVoice recognizer (check model paths)")?;
 
@@ -337,11 +342,7 @@ impl LocalPipeline {
             }
             Some("kokoro") => "kokoro",
             Some(other) => bail!("未知 TTS 后端: {other}（可选 piper | melo | kokoro）"),
-            // 自动默认 Kokoro（清晰优先）；流式断流问题由并行合成解决，不再靠换模型。
-            None => {
-                let _ = prefer_low_latency;
-                "kokoro"
-            }
+            None => "kokoro",
         };
 
         let (tts_config, effective_sid, backend_name) = if backend_name == "piper" {
@@ -418,6 +419,7 @@ impl LocalPipeline {
             models,
             recognizer,
             tts,
+            synth_lock: Mutex::new(()),
             vad_threshold,
             tts_sid: effective_sid,
             tts_backend: backend_name,
@@ -455,7 +457,7 @@ impl LocalPipeline {
         let mut segmenter = self.create_vad_segmenter(self.vad_threshold)?;
         let mut segments = Vec::new();
         for ev in segmenter.push(samples16k).into_iter().chain(segmenter.flush()) {
-            if let VadEvent::Segment(s) = ev {
+            if let VadEvent::Segment { samples: s, .. } = ev {
                 if !s.is_empty() {
                     segments.push(s);
                 }
@@ -467,6 +469,11 @@ impl LocalPipeline {
     /// 创建一个持续分句器（连续聆听模式用，可指定 VAD 阈值）。
     pub fn create_vad_segmenter(&self, threshold: f32) -> Result<VadSegmenter> {
         VadSegmenter::new(&self.models.silero_vad, threshold)
+    }
+
+    /// 仅改变连续聆听的停顿阈值，离线转写保留较长的分句窗口。
+    pub fn listen_segmenter(&self, threshold: f32, silence_ms: u32) -> Result<VadSegmenter> {
+        VadSegmenter::with_silence(&self.models.silero_vad, threshold, silence_ms)
     }
 
     pub fn kws_available(&self) -> bool {
@@ -597,6 +604,7 @@ impl LocalPipeline {
 
     /// 按指定语速合成（<1 变慢）。语速标定 bench 用它扫描不同速度的听辨率。
     pub fn synthesize_with_speed(&self, text: &str, speed: f32) -> Result<(Vec<f32>, i32)> {
+        let _guard = self.synth_lock.lock().map_err(|_| anyhow::anyhow!("TTS 合成线程异常退出"))?;
         if self.tts_backend == "piper" {
             // sherpa v2 的 Piper VITS 无内置前端：文本先经 espeak-ng 转音素序列，
             // 以 phoneme_codepoints 注入，原文传空（与官方 piper-phonemize 示例一致）。
@@ -775,7 +783,8 @@ pub fn normalize_peak(samples: &mut [f32], target: f32) {
 /// Dota 术语 ASR 纠错：SenseVoice 对“假腿/分身斧/狂战”等词的常见同音误识别。
 /// 只做词表替换（域内高频词优先），ASR 原文其余部分不动。
 pub fn correct_dota_terms(text: &str) -> String {
-    const REPLACEMENTS: [(&str, &str); 10] = [
+    const REPLACEMENTS: [(&str, &str); 11] = [
+        ("黑黄杖", "黑皇杖"),
         ("甲推", "假腿"),
         ("夹腿", "假腿"),
         ("加腿", "假腿"),
@@ -788,6 +797,28 @@ pub fn correct_dota_terms(text: &str) -> String {
         ("敌法是", "敌法师"),
     ];
     let mut out = text.to_string();
+    // 仅在询问金币数量的语境纠正“只报数字”，不修改正常举报用语。
+    if text.contains("多少金币") {
+        out = out.replace("举报数字", "只报数字");
+    }
+    // 莱恩人机局的实测误听。保留“逃出魔掌”等正常用语。
+    if text.trim_matches([' ', '，', '。', '？', '?']) == "魔掌" {
+        out = out.replace("魔掌", "魔杖");
+    } else {
+        for phrase in ["魔掌多少钱", "魔掌多少金", "魔掌价格", "买魔掌", "先出魔掌"]
+        {
+            if out.contains(phrase) {
+                out = out.replace(phrase, &phrase.replace("魔掌", "魔杖"));
+            }
+        }
+    }
+    if text.contains("做事业")
+        && ["辅助", "插眼", "排眼", "几号位"]
+            .iter()
+            .any(|w| text.contains(w))
+    {
+        out = out.replace("做事业", "做视野");
+    }
     for (from, to) in REPLACEMENTS {
         out = out.replace(from, to);
     }
@@ -821,16 +852,34 @@ const MAX_CLAUSE_CHARS: usize = 12;
 
 /// 从流式文本缓冲中取走第一句/小句（含标点）。
 /// 句末标点必定切分；逗号类标点在前文非空白字符达到 4 个时也切分；
-/// 无标点长句达到 MAX_CLAUSE_CHARS 时强制切分（除非其后 4 字内有标点），
+/// 无标点长句在 MAX_CLAUSE_CHARS 附近切分，保留完整的数字和英文单词，
 /// 让 TTS 能按短语逐段合成、尽早开始播报。
 pub fn take_sentence(buffer: &mut String) -> Option<String> {
     let mut prefix_non_ws = 0usize;
     for (idx, ch) in buffer.char_indices() {
+        // 文本流可能刚好停在 “55.”。等下一片确认是小数点还是句号，
+        // 达到小句长度上限时也保留完整数字和紧随其后的百分号。
+        let next = buffer[idx + ch.len_utf8()..].chars().next();
+        let decimal = ch == '.'
+            && buffer.as_bytes()[..idx].last().is_some_and(u8::is_ascii_digit)
+            && next.is_none_or(|c| c.is_ascii_digit());
+        let number = ch.is_ascii_digit()
+            && next.is_none_or(|c| c.is_ascii_digit() || matches!(c, '.' | '%' | '％'));
+        if decimal || number {
+            prefix_non_ws += 1;
+            continue;
+        }
         let is_end = SENTENCE_END.contains(&ch);
         let is_clause = CLAUSE_END.contains(&ch) && prefix_non_ws >= 4;
         let at_max = !ch.is_whitespace() && prefix_non_ws + 1 >= MAX_CLAUSE_CHARS;
         if is_end || is_clause || at_max {
             if at_max && !is_end && !is_clause {
+                // 英文技能名和内部装备名可能跨多个 token。等词尾再切分。
+                let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                if word_char(ch) && next.is_none_or(word_char) {
+                    prefix_non_ws += 1;
+                    continue;
+                }
                 // 再往后 4 个非空白字符内若有标点，交给标点切分，不在这里硬切。
                 let ahead_has_delim = buffer[idx + ch.len_utf8()..]
                     .chars()
@@ -924,6 +973,34 @@ impl Drop for MicStream {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// 按真实时间回放测试音频，沿用连续聆听的唤醒、分句和打断逻辑。
+/// 不打开输入设备。末尾追加短静音以便 VAD 输出最后一句。
+pub fn spawn_wav_stream(path: &Path) -> Result<MicStream> {
+    let wave = Wave::read(&pstr(path))
+        .with_context(|| format!("读取 WAV 失败: {}", path.display()))?;
+    if wave.sample_rate() <= 0 || wave.samples().is_empty() {
+        bail!("无效或空的 WAV: {}", path.display());
+    }
+    let mut samples = resample_mono(wave.samples(), wave.sample_rate() as u32, ASR_SAMPLE_RATE);
+    samples.resize(samples.len() + ASR_SAMPLE_RATE as usize, 0.0);
+    let (tx, rx) = std_mpsc::channel();
+    let (stop_tx, stop_rx) = std_mpsc::channel();
+    let join = std::thread::spawn(move || {
+        let mut deadline = Instant::now();
+        for block in samples.chunks(ASR_SAMPLE_RATE as usize / 100) {
+            if tx.send(block.to_vec()).is_err() {
+                break;
+            }
+            deadline += Duration::from_millis(10);
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if !matches!(stop_rx.recv_timeout(wait), Err(std_mpsc::RecvTimeoutError::Timeout)) {
+                break;
+            }
+        }
+    });
+    Ok(MicStream { rx: Some(rx), stop_tx: Some(stop_tx), join: Some(join) })
 }
 
 pub fn spawn_mic_stream() -> Result<MicStream> {
@@ -1092,9 +1169,20 @@ pub struct VadSegmenter {
 #[derive(Debug)]
 pub enum VadEvent {
     SpeechStarted,
-    Segment(Vec<f32>),
+    Segment {
+        samples: Vec<f32>,
+        /// 根据输入样本时间线估计话音末尾，不包括等待静音和 ASR 补白。
+        speech_end: Instant,
+    },
     /// 唤醒词命中（由 KWS 检测器在泵送线程产生，携带命中的词条文本）。
     KeywordSpotted(String),
+}
+
+// 首尾计时跳过数字静音和极低电平的合成音频头尾，约 -50 dBFS。
+const SIGNAL_FLOOR: f32 = 0.003;
+
+fn samples_duration(n: u64, rate: u32) -> Duration {
+    Duration::from_secs_f64(n as f64 / rate.max(1) as f64)
 }
 
 const SEG_PRE_PAD: u64 = 4800; // 300ms @16k
@@ -1102,11 +1190,14 @@ const SEG_POST_PAD: u64 = 2400; // 150ms @16k
 
 impl VadSegmenter {
     pub fn new(silero_model: &Path, threshold: f32) -> Result<Self> {
+        Self::with_silence(silero_model, threshold, 900)
+    }
+
+    fn with_silence(silero_model: &Path, threshold: f32, silence_ms: u32) -> Result<Self> {
         let mut silero = SileroVadModelConfig::default();
         silero.model = Some(pstr(silero_model));
         silero.threshold = threshold;
-        // 停顿切句阈值 0.9s：0.6s 会把说话人思考停顿（“我想用来…”）切成半句。
-        silero.min_silence_duration = 0.9;
+        silero.min_silence_duration = silence_ms as f32 / 1000.0;
         silero.min_speech_duration = 0.25;
         silero.max_speech_duration = 30.0;
         let config = VadModelConfig {
@@ -1137,7 +1228,15 @@ impl VadSegmenter {
                 start.saturating_sub(SEG_PRE_PAD),
                 start + n + SEG_POST_PAD,
             );
-            events.push(VadEvent::Segment(if padded.len() > raw.len() { padded } else { raw }));
+            let last = raw.iter().rposition(|s| s.abs() >= SIGNAL_FLOOR)
+                .map_or(n, |i| i as u64 + 1);
+            let received = self.history.start + self.history.data.len() as u64 + self.buffer.len() as u64;
+            let lag = samples_duration(received.saturating_sub(start + last), ASR_SAMPLE_RATE);
+            let now = Instant::now();
+            events.push(VadEvent::Segment {
+                speech_end: now.checked_sub(lag).unwrap_or(now),
+                samples: if padded.len() > raw.len() { padded } else { raw },
+            });
         }
     }
 
@@ -1455,6 +1554,7 @@ pub struct PlaybackState {
     queue: VecDeque<f32>,
     generation: u64,
     first_output_at: Option<Instant>,
+    first_voice_at: Option<Instant>,
     played_samples: usize,
     /// 播放开始后队列被取空的样本数（边合边播跟不上时的断流时长，可换算停顿秒数）。
     underrun_samples: usize,
@@ -1474,6 +1574,7 @@ impl PlaybackState {
             queue: VecDeque::new(),
             generation: 0,
             first_output_at: None,
+            first_voice_at: None,
             played_samples: 0,
             underrun_samples: 0,
             prebuffer_samples: 0,
@@ -1523,6 +1624,7 @@ impl PlaybackState {
         self.generation += 1;
         self.queue.clear();
         self.first_output_at = None;
+        self.first_voice_at = None;
         self.flush_requested = false;
         self.generation
     }
@@ -1549,6 +1651,11 @@ impl PlaybackState {
             if self.first_output_at.is_none() {
                 self.first_output_at = Some(Instant::now());
             }
+            if self.first_voice_at.is_none() {
+                if let Some(i) = out[..n].iter().position(|s| s.abs() >= SIGNAL_FLOOR) {
+                    self.first_voice_at = Some(Instant::now() + samples_duration(i as u64, self.device_rate));
+                }
+            }
             self.played_samples += n;
             // 回采刚播出的样本作为 AEC 远端参考（只保留最近约 2 秒）。
             let mut tap = self.reference_tap.lock().unwrap();
@@ -1557,7 +1664,7 @@ impl PlaybackState {
             while tap.len() > cap {
                 tap.pop_front();
             }
-        } else if self.first_output_at.is_some() {
+        } else if self.first_output_at.is_some() && !self.flush_requested {
             self.underrun_samples += out.len();
         }
         n
@@ -1569,6 +1676,11 @@ impl PlaybackState {
 
     pub fn first_output_at(&self) -> Option<Instant> {
         self.first_output_at
+    }
+
+    /// 首个超过静音阈值的样本进入输出回调的时间估计，未计硬件的额外延迟。
+    pub fn first_voice_at(&self) -> Option<Instant> {
+        self.first_voice_at
     }
 
     pub fn played_samples(&self) -> usize {
@@ -1819,27 +1931,37 @@ fn run_null_loop(
     device_rate: u32,
 ) {
     let _ = ready_tx.send(Ok(()));
-    let mut stop_requested = false;
+    // 模拟设备的 10 ms 回调。收消息与等待下一次播放共用同一个截止时间，
+    // 避免每个音频块既等待 recv_timeout 又 sleep，导致排队和打断测试失真。
+    let mut buf = vec![0.0f32; (device_rate / 100).max(1) as usize];
+    let period = Duration::from_millis(10);
+    let mut next_tick = Instant::now() + period;
+    let mut stopping = false;
     loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            let mut st = state.lock().unwrap();
+            st.pop_samples(&mut buf);
+            if stopping && st.is_empty() {
+                break;
+            }
+            next_tick += period;
+            continue;
+        }
+        match rx.recv_timeout(wait) {
             Ok(PlayerMsg::Chunk { generation, samples }) => {
                 state.lock().unwrap().push_chunk(generation, &samples);
             }
             Ok(PlayerMsg::Stop) => {
-                stop_requested = true;
-                state.lock().unwrap().mark_flush_requested();
+                stopping = true;
+                let mut st = state.lock().unwrap();
+                if st.is_empty() {
+                    break;
+                }
+                st.mark_flush_requested();
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-        // 每轮排空一批（按真实速度睡眠），打断时控制端清队列这里随即感知。
-        let mut buf = vec![0.0f32; 512];
-        let n = state.lock().unwrap().pop_samples(&mut buf);
-        if n > 0 {
-            std::thread::sleep(Duration::from_secs_f64(n as f64 / device_rate.max(1) as f64));
-        }
-        if stop_requested && state.lock().unwrap().is_empty() {
-            break;
         }
     }
 }
@@ -1888,6 +2010,35 @@ mod tests {
     }
 
     #[test]
+    fn take_sentence_keeps_dota_names_across_token_boundaries() {
+        for (mut buf, suffix, expected) in [
+            ("用 Stone Remnan".to_string(), "t 清线补刀", "用 Stone Remnant"),
+            ("645金币先出magic".to_string(), "_stick加鞋游走", "645金币先出magic_stick"),
+        ] {
+            assert!(take_sentence(&mut buf).is_none());
+            buf.push_str(suffix);
+            assert_eq!(take_sentence(&mut buf).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn take_sentence_preserves_streamed_decimal_percentages() {
+        // 第二组让数字的首位恰好落在第 12 字（长句切分点）。
+        for prefix in ["这版本总体胜率", "该英雄在本版本总体胜率"] {
+            let mut buf = prefix.to_string();
+            for chunk in ["5", "5.", "7"] {
+                buf.push_str(chunk);
+                assert_eq!(take_sentence(&mut buf), None);
+            }
+            buf.push_str("%，是名单里最高的。");
+            assert_eq!(take_sentence(&mut buf).unwrap(), format!("{prefix}55.7%，"));
+            assert_eq!(buf, "是名单里最高的。");
+        }
+        let mut period = "等级是5. 下一句".to_string();
+        assert_eq!(take_sentence(&mut period).as_deref(), Some("等级是5."));
+    }
+
+    #[test]
     fn chunk_resampler_streaming_48k_to_16k() {
         let mut rs = ChunkResampler::new(48000, 16000);
         let mut total = 0usize;
@@ -1933,10 +2084,21 @@ mod tests {
 
     #[test]
     fn correct_dota_terms_fixes_common_asr_errors() {
+        assert_eq!(correct_dota_terms("魔掌多少钱？"), "魔杖多少钱？");
+        assert_eq!(correct_dota_terms("魔掌。"), "魔杖。");
+        assert_eq!(correct_dota_terms("逃出魔掌。"), "逃出魔掌。");
+        assert_eq!(
+            correct_dota_terms("作为辅助，我应该怎么做事业？"),
+            "作为辅助，我应该怎么做视野？"
+        );
+        assert_eq!(correct_dota_terms("我想做事业"), "我想做事业");
+        assert_eq!(correct_dota_terms("对面谁出了黑黄杖"), "对面谁出了黑皇杖");
         assert_eq!(correct_dota_terms("先出甲推，狂站太贵"), "先出假腿，狂战太贵");
         assert_eq!(correct_dota_terms("分身府出来再补"), "分身斧出来再补");
         assert_eq!(correct_dota_terms("迪法师前期"), "敌法师前期");
         assert_eq!(correct_dota_terms("今天天气不错"), "今天天气不错");
+        assert_eq!(correct_dota_terms("我现在有多少金币，举报数字。"), "我现在有多少金币，只报数字。");
+        assert_eq!(correct_dota_terms("举报数字昵称的玩家"), "举报数字昵称的玩家");
     }
 
     #[test]
@@ -2013,6 +2175,25 @@ mod tests {
         assert_eq!(&out[..n], &[0.4, 0.5]);
         assert!(st.first_output_at().is_some());
         assert_eq!(st.played_samples(), 2);
+    }
+
+    #[test]
+    fn first_voice_excludes_leading_silence_and_resets_on_interrupt() {
+        let mut state = PlaybackState::new();
+        state.set_device_rate(16000);
+        assert!(state.push_chunk(0, &[0.0, 0.001, 0.0, -0.1]));
+        let mut out = [0.0; 2];
+        assert_eq!(state.pop_samples(&mut out), 2);
+        assert!(state.first_output_at().is_some());
+        assert!(state.first_voice_at().is_none());
+        let before = Instant::now();
+        assert_eq!(state.pop_samples(&mut out), 2);
+        assert!(state.first_voice_at().unwrap() >= before + samples_duration(1, 16000));
+        state.mark_flush_requested();
+        assert_eq!(state.pop_samples(&mut out), 0);
+        assert_eq!(state.underrun_samples(), 0);
+        state.interrupt();
+        assert!(state.first_voice_at().is_none());
     }
 
     #[test]
@@ -2106,6 +2287,23 @@ mod tests {
             out2_rms > near_rms * 0.4,
             "near-end over-suppressed: out={out2_rms:.4} near={near_rms:.4}"
         );
+    }
+
+    #[test]
+    fn wav_replay_resamples_and_closes_without_a_microphone() {
+        let path = std::env::temp_dir().join(format!("d2buddy-input-{}.wav", std::process::id()));
+        LocalPipeline::save_wav(&[0.25; 2400], 24000, &path).unwrap();
+        let mut input = spawn_wav_stream(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let rx = input.take_receiver();
+        let mut audio = Vec::new();
+        while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(3)) {
+            audio.extend(chunk);
+        }
+        input.stop();
+        assert_eq!(audio.len(), 1600 + 16000);
+        assert!(audio[..1600].iter().any(|x| x.abs() > 0.1));
+        assert!(audio[1600..].iter().all(|x| *x == 0.0));
     }
 
     #[test]

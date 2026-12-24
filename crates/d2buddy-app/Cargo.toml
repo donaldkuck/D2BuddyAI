@@ -12,8 +12,10 @@ path = "src/main.rs"
 [features]
 # --features voice-local 时才编译本地离线语音 POC（拉起 sherpa-onnx + cpal）
 voice-local = ["d2buddy-voice/local"]
-# 截图感知：提问时抓游戏窗口小地图区域做本地 CV（需系统屏幕录制权限）
+# 截图感知：整窗截图和视觉模型（需系统屏幕录制权限）
 voice-vision = ["d2buddy-vision/capture"]
+# 离线解析 Dota 2 客户端录像，日常监听无需安装解析器。
+replay = ["dep:source2-demo"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,6 +25,13 @@ d2buddy-llm = { path = "../d2buddy-llm" }
 d2buddy-meta = { path = "../d2buddy-meta" }
 d2buddy-vision = { path = "../d2buddy-vision" }
 d2buddy-voice = { path = "../d2buddy-voice" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+url = "2"
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
+source2-demo = { version = "0.6.2", optional = true, default-features = false, features = ["dota"] }
+
+[dev-dependencies]
+axum.workspace = true

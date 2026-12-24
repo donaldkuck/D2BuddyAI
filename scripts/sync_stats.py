@@ -3,7 +3,7 @@
 
 静态数据（属性/技能/装备）由 sync_meta.py 维护；本脚本补齐随对局变化的统计：
 - heroStats：各英雄总体/分段/职业胜率与出场量（OpenDota 近期公共匹配口径，窗口以官方为准）
-- benchmarks：各英雄同段位中位水平（金钱/分、经验/分、英雄伤害/分等）
+- benchmarks：各英雄总体中位水平（金钱/分、经验/分、英雄伤害/分等）
 - durations：时长分桶胜率（前期/中期/后期强弱曲线）
 - heroes/{id}/matchups：对抗矩阵（该英雄对每个对手的场次/胜场/advantage）
 - Explorer 一次聚合查询：同队组合胜率（解析比赛子集、近 90 天、>=20 场）
@@ -237,7 +237,7 @@ def main() -> int:
             round(int(hs.get("turbo_wins") or 0) / turbo_pick, 4) if turbo_pick else None
         )
 
-        # benchmarks（同段位中位水平）
+        # benchmarks（仅按英雄查询，不区分段位和游戏分钟）
         try:
             bench = fetch_json(
                 f"{API_BASE}/benchmarks?hero_id={hero_id}",

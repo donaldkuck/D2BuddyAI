@@ -2,5 +2,15 @@
 /models/
 /scripts/.cache_stats/
 config.toml
+/practice.toml
 *.log
 .DS_Store
+*.gsi.jsonl
+/growth-dashboard.html
+
+# Local captures and Python caches
+/captures/
+__pycache__/
+*.pyc
+.env
+*.key

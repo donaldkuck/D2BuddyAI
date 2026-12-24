@@ -11,9 +11,7 @@
     "aeon_disk",
     "aether_lens",
     "aghanims_shard",
-    "aghanims_shard_roshan",
     "ancient_janggo",
-    "angels_demise",
     "arcane_blink",
     "arcane_boots",
     "armlet",
@@ -45,14 +43,11 @@
     "caduceus",
     "chainmail",
     "chasm_stone",
-    "cheese",
     "circlet",
     "clarity",
     "claymore",
     "cloak",
     "consecrated_wraps",
-    "cornucopia",
-    "courier",
     "crellas_crozier",
     "crimson_guard",
     "crown",
@@ -67,7 +62,6 @@
     "devastator",
     "diadem",
     "diffusal_blade",
-    "diffusal_blade_2",
     "disperser",
     "dragon_lance",
     "dust",
@@ -76,13 +70,11 @@
     "enchanted_mango",
     "energy_booster",
     "essence_distiller",
-    "eternal_shroud",
     "ethereal_blade",
     "faerie_fire",
     "falcon_blade",
     "flask",
     "fluffy_hat",
-    "flying_courier",
     "force_staff",
     "gauntlets",
     "gem",
@@ -99,14 +91,12 @@
     "heavens_halberd",
     "helm_of_iron_will",
     "helm_of_the_dominator",
-    "helm_of_the_overlord",
     "holy_locket",
     "hurricane_pike",
     "hydras_breath",
     "hyperstone",
     "infused_raindrop",
     "invis_sword",
-    "javelin",
     "kaya",
     "kaya_and_sange",
     "lesser_crit",
@@ -126,9 +116,6 @@
     "monkey_king_bar",
     "moon_shard",
     "mystic_staff",
-    "necronomicon",
-    "necronomicon_2",
-    "necronomicon_3",
     "null_talisman",
     "nullifier",
     "oblivion_staff",
@@ -145,7 +132,6 @@
     "phylactery",
     "pipe",
     "platemail",
-    "pocket_roshan",
     "point_booster",
     "power_treads",
     "quarterstaff",
@@ -154,7 +140,6 @@
     "rapier",
     "reaver",
     "refresher",
-    "refresher_shard",
     "relic",
     "ring_of_basilius",
     "ring_of_health",
@@ -164,7 +149,6 @@
     "ristuls_devotion",
     "robe",
     "rod_of_atos",
-    "royale_with_cheese",
     "sange",
     "sange_and_yasha",
     "satanic",
@@ -187,22 +171,17 @@
     "splintmail",
     "staff_of_wizardry",
     "starforge",
-    "stout_shield",
     "swift_blink",
     "talisman_of_evasion",
     "tango",
-    "tango_single",
     "tiara_of_selemene",
-    "tome_of_knowledge",
     "tpscroll",
     "tranquil_boots",
     "travel_boots",
     "travel_boots_2",
-    "trident",
     "ultimate_orb",
     "ultimate_scepter",
     "ultimate_scepter_2",
-    "ultimate_scepter_roshan",
     "urn_of_shadows",
     "vanguard",
     "veil_of_discord",
@@ -210,7 +189,6 @@
     "vladmir",
     "void_stone",
     "voodoo_mask",
-    "ward_dispenser",
     "ward_observer",
     "ward_sentry",
     "wind_lace",
@@ -218,7 +196,6 @@
     "witch_blade",
     "wizard_hat",
     "wraith_band",
-    "wraith_pact",
     "yasha",
     "yasha_and_kaya"
   ],
@@ -260,6 +237,13 @@
         "npc_dota_hero_storm_spirit"
       ],
       "playstyle_notes": "狂战成型前避免无意义参团；分身斧出来后进入强势带线牵制期。",
+      "skill_notes": {
+        "patch": "7.42a",
+        "tips": {
+          "antimage_blink": "准备用闪烁切入前先找好撤退路线。敌人控制还在、没人接应时，留闪烁脱身。",
+          "antimage_mana_void": "大招按主目标缺失的魔法值造成范围伤害。优先找缺蓝多且身边还有敌人的目标，别只看谁残血。"
+        }
+      },
       "stats": {
         "win_rate": 0.4807,
         "pub_pick": 365506,
@@ -538,6 +522,13 @@
         "npc_dota_hero_crystal_maiden"
       ],
       "playstyle_notes": "跳刀成型后以先手开团为主，嘲讽留给敌方核心输出位。",
+      "skill_notes": {
+        "patch": "7.42a",
+        "tips": {
+          "axe_berserkers_call": "吼只能控住身边的敌人。先等队友进到能补伤害的位置，再考虑贴近关键目标。",
+          "axe_culling_blade": "淘汰之刃完成击杀才能重置冷却。等血线进斩杀范围再出手，血量看不清别承诺能斩。"
+        }
+      },
       "stats": {
         "win_rate": 0.4976,
         "pub_pick": 427577,
@@ -4312,7 +4303,88 @@
         "move_speed": 290,
         "projectile_speed": 900
       },
-      "abilities": []
+      "abilities": [
+        {
+          "name": "sandking_burrowstrike",
+          "display_name": "Burrowstrike",
+          "ultimate": false,
+          "damage_type": "Magical",
+          "cooldowns": [
+            "14",
+            "13",
+            "12",
+            "11"
+          ],
+          "mana_costs": [
+            "100",
+            "110",
+            "120",
+            "130"
+          ],
+          "description": "Sand King burrows into the ground and tunnels forward, damaging and stunning enemy units above him as he resurfaces. Adds Caustic Finale poison to heroes hit\n\n Can be put on alt-cast to immediately cast in the desired direction, without walking towards the targeted location."
+        },
+        {
+          "name": "sandking_sand_storm",
+          "display_name": "Sand Storm",
+          "ultimate": false,
+          "damage_type": "Magical",
+          "cooldowns": [
+            "40",
+            "34",
+            "28",
+            "22"
+          ],
+          "mana_costs": [
+            "85"
+          ],
+          "description": "Sand King creates a fearsome sandstorm that damages enemy units and grants Sand King Invisibility while he is in it. The effect ends when Sand King leaves the area."
+        },
+        {
+          "name": "sandking_caustic_finale",
+          "display_name": "Caustic Finale",
+          "ultimate": false,
+          "damage_type": "Magical",
+          "cooldowns": [],
+          "mana_costs": [],
+          "description": "Sand King's attacks inject a venom that causes enemy units to violently explode when they die that does a flat amount of damage and an additional amount based on the dying units max health."
+        },
+        {
+          "name": "sandking_epicenter",
+          "display_name": "Epicenter",
+          "ultimate": true,
+          "damage_type": "Magical",
+          "cooldowns": [
+            "120",
+            "110",
+            "100"
+          ],
+          "mana_costs": [
+            "150",
+            "225",
+            "300"
+          ],
+          "description": "After a cast point of 2 seconds, Sand King sends a disturbance into the earth, causing it to shudder violently. All enemies caught within range will take damage and become slowed. Each subsequent pulse increases the radius of damage dealt."
+        },
+        {
+          "name": "sandking_scorpion_strike",
+          "display_name": "Stinger",
+          "ultimate": false,
+          "damage_type": "Physical",
+          "cooldowns": [
+            "15",
+            "12",
+            "9",
+            "6"
+          ],
+          "mana_costs": [
+            "35",
+            "40",
+            "45",
+            "50"
+          ],
+          "description": "Sand King strikes an area, performing an attack on all enemies in the area of effect, dealing extra damage to each. Attacks have decreased Item Potency. Enemies within an innermost radius of 120 take 40% extra damage. Applies Caustic Finale and a slow to all enemies hit."
+        }
+      ]
     },
     "npc_dota_hero_storm_spirit": {
       "display_name": "Storm Spirit",
@@ -19761,6 +19833,13 @@
       "counters": [],
       "good_against": [],
       "playstyle_notes": "",
+      "skill_notes": {
+        "patch": "7.42a",
+        "tips": {
+          "obsidian_destroyer_astral_imprisonment": "关住的目标暂时无敌。队友正在集火时别随手关，留给需要暂时隔离的目标。",
+          "obsidian_destroyer_sanity_eclipse": "大招伤害看双方最大魔法值的差距。别只看对方当前还剩多少蓝，差值不明别承诺斩杀。"
+        }
+      },
       "stats": {
         "win_rate": 0.4819,
         "pub_pick": 145620,
@@ -24993,6 +25072,12 @@
         "npc_dota_hero_axe"
       ],
       "playstyle_notes": "分身斧前以发育为主，正面团战大招分割战场，不要单独带线过深。",
+      "skill_notes": {
+        "patch": "7.42a",
+        "tips": {
+          "medusa_stone_gaze": "石化需要敌人面向你。敌人围上来时用大招逼他们转身，别指望追着背对你的敌人立刻石化。"
+        }
+      },
       "stats": {
         "win_rate": 0.4983,
         "pub_pick": 77539,
@@ -28455,6 +28540,13 @@
       "counters": [],
       "good_against": [],
       "playstyle_notes": "",
+      "skill_notes": {
+        "patch": "7.42a",
+        "tips": {
+          "earth_spirit_rolling_boulder": "滚石先手要看会先撞到谁和队友能否跟上。没人接应就留滚撤退。",
+          "earth_spirit_magnetize": "磁化先影响自己近身的敌人。等能安全贴近目标且有接应再开。石头用来续磁，起手不要求敌人靠近石头。"
+        }
+      },
       "stats": {
         "win_rate": 0.4693,
         "pub_pick": 61442,

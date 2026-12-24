@@ -1,6 +1,7 @@
 # D2Buddy AI 配置模板 —— 复制为 config.toml 后按需修改。
 # 工作区根目录已提供 data/meta_current.json（sync_meta.py + sync_stats.py 生成的
-# 当前版本静态常识 + OpenDota 动态统计；更新见 scripts/ 下两个脚本）。
+# 当前版本静态常识 + OpenDota 动态统计）。
+# 同目录的可选 pro_lanes.json 由 scripts/sync_pro.py 生成，启用条件见 docs/pro-lanes.md。
 
 # GSI 本地监听端口（对应 gamestate_integration_d2buddy.cfg 里的 uri 端口）
 gsi_port = 3000
@@ -9,12 +10,20 @@ gsi_port = 3000
 # Turbo 胜率与常规局不同：开启后 BP 推荐与局内统计改用 Turbo 专属胜率。
 game_mode = "auto"
 
+# 主动播报默认讲下一波兵线、资源和推进计划。detailed 还会指导对线操作、交战站位和应急手段。
+# 两种模式都能直接提问。此项放在第一个表头前。
+coach_mode = "macro"  # "macro" | "detailed"
+
 # 玩家段位（1=先锋 2=卫士 3=骑士 4=尊享 5=传说 6=万古 7=超凡 8=冠绝）：
 # 设置后胜率统计优先用该分段口径；注释掉表示用全段混合总体胜率。
 # stats_bracket = 6
 
 # 最新版本知识库文件路径（相对路径以启动时的工作目录为基准）
 meta_path = "data/meta_current.json"
+
+# 可选。设置后本地保存最近 500 条练习分类、补刀、阵亡、装备首次观测时间和讲解偏好，不写入对话原文。
+# practice_path = "practice.toml"
+# auto_dashboard = true  # 成功保存赛后档案时在同目录生成 growth-dashboard.html
 
 [llm]
 # Phase 1 文本 LLM（二选一）:
@@ -40,9 +49,10 @@ provider = "realtime_ws"
 
 # 自由麦与唤醒词参数
 vad_threshold = 0.65            # 人声检测灵敏度 (0.0 ~ 1.0)
+endpoint_silence_ms = 360       # 连续聆听的句末静音阈值（250~1500 毫秒）。习惯长停顿可调到 900
 preroll_buffer_ms = 1500        # 触发前保留的预缓冲毫秒数，防止吞字
 wake_word = "小布丁"             # trigger_mode = "wake_word" 时生效（拼音建模，见 docs）
-followup_window_sec = 18        # 唤醒后免重复唤醒的连续对话窗口时长
+followup_window_sec = 18        # 唤醒及教练等待补充的秒数。多轮问答另在内存中保留最多 8 轮、3 分钟。
 require_headphone_check = true  # 开放麦模式下检测外放设备并提醒佩戴耳机
 
 # 按键说话参数 (trigger_mode = "push_to_talk" 时生效)
@@ -50,23 +60,24 @@ ptt_hotkey = "Mouse4"
 barge_in_enabled = true         # 允许玩家随时开口或按键打断 AI 当前播报
 
 [vision]
-# 截图感知：`--voice-listen` 提问时自动全屏截图并裁剪到游戏窗口做本地 CV
-# （小地图 + 记分板敌方装备图标模板匹配；需构建时带 --features voice-vision，
-# 且宿主 App 需系统“屏幕录制”权限；截图不上传、只转文本，窗口外桌面内容不进分析）。
+# 信息不足时，按需捕获一帧前台 Dota 2 游戏窗口。需 voice-vision，连续聆听另需 voice-local。
+# macOS 需要屏幕录制权限。local_cv 不上传图片，vlm 会将游戏画面发给视觉服务。
+# 离线回放已有截图可用 --vision-test --vision-input cap.png --vision-provider local_cv。
 enabled = false
-capture_on_question = true
-# 小地图 ROI 相对窗口坐标 [x, y, w, h]（默认按 16:9 全屏估计，分辨率/UI 缩放不同请用 --vision-test 校准）
+capture_on_question = true  # 玩家提问，已知金币等可直接回答的情况会跳过
+capture_on_alert = false    # 单独授权关键主动提醒，启用 vlm 时可能产生额外图片费用
+# 小地图相对窗口坐标 [x, y, w, h]。默认值会比较左右下角的红绿标记，自定义值直接指定区域。
 minimap_roi = [0.0, 0.735, 0.133, 0.265]
-# 记分板(按住 Tab 时)面板 ROI 与装备图标列几何（估计值，用 --vision-test --vision-save 存图校准）
+# 仅适用于能显示装备列的记分板布局。按键因玩家而异，实测人机局玩家视角没有敌方装备列。
 scoreboard_roi = [0.27, 0.04, 0.46, 0.44]
 scoreboard_item_x0 = 0.50
 scoreboard_item_dx = 0.052
-# 分析模式："local_cv"（本地模板匹配，离线默认）| "vlm"（视觉大模型，任意布局免校准，需联网）
+# 分析模式："local_cv"（本地模板匹配，离线默认）| "vlm"（视觉大模型，无需手动设定区域，向配置的接口发送整张图片）
 provider = "local_cv"
-# VLM 专用配置（OpenAI 兼容接口；留空时继承 [llm] 的 base_url/model/api_key_env）
+# VLM 默认继承 [llm] 的地址和模型，仅同源且未指定 vlm_api_key_env 时继承密钥环境变量。
+# 不同服务请设置对应环境变量名。显式 vlm_api_key_env = "" 表示免鉴权。
 # vlm_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 # vlm_model = "qwen-vl-max"
 # vlm_api_key_env = "DASHSCOPE_API_KEY"
-# DeepSeek: vlm_base_url = "https://api.deepseek.com"，模型用 "deepseek-flash"
-# （deepseek-v4-pro 不支持图片；继承到文本模型名时代码会自动切到 deepseek-flash）。
+# 使用 https://api.deepseek.com 时，未指定视觉模型默认映射为 deepseek-flash。
 minimap_interval_sec = 4

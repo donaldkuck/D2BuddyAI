@@ -1,13 +1,14 @@
 //! d2buddy-meta: 单一最新版本知识库。
 //!
-//! 只保留当前生效补丁的一份 `meta_current.json`，启动时全量加载进内存 HashMap，
-//! 查询为微秒级。历史版本不保留，仅在英雄条目上保留 `recent_change` 一句话摘要，
-//! 避免旧数据污染上下文导致 LLM 幻觉。
-//!
-//! Phase 1 数据来源（OpenDota 等公开统计的自动同步流水线）尚未定版，
-//! 当前以 `data/meta_current.json` 示例文件手工维护；`manifest.json` 热更新
-//! 协议见 README 中的 Sprint 0 决策项。
+//! 启动时加载 `meta_current.json`。sync_meta.py 同步 dotaconstants 并保留手填字段，
+//! sync_stats.py 合并 OpenDota 统计。补丁标签、统计生成时间和实际样本区间是三个概念。
 
+mod guides;
+mod fights;
+pub use fights::{FightStats, TradeStats};
+pub use guides::{GuideBook, HeroGuide, MatchPlan, SkillLesson};
+mod pro;
+pub use pro::{ItemTiming, Lane, LaneProfile, LastHits, RotationStats, SkillPick};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -77,6 +78,14 @@ pub struct HeroStats {
     /// 不是单件胜率；按阶段降序，prompt 侧只取前几件）。
     #[serde(default)]
     pub item_popularity: Vec<HeroItemStat>,
+}
+
+/// 胜率与口径一起传递，避免把总体出场数标成段位或 Turbo 的样本量。
+#[derive(Debug)]
+pub struct WinRateSample {
+    pub rate: f64,
+    pub label: String,
+    pub picks: Option<u64>,
 }
 
 /// 单个分路的样本与胜率。lane_role：1 安全路 / 2 中路 / 3 劣单路 / 4 打野 / 5 游走。
@@ -249,6 +258,13 @@ impl Default for GlobalConstants {
     }
 }
 
+/// 从具体技能机制整理的条件建议。按本地资料版本和技能内部名匹配。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SkillNotes {
+    pub patch: String,
+    pub tips: HashMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HeroMeta {
     #[serde(default)]
@@ -272,6 +288,8 @@ pub struct HeroMeta {
     pub good_against: Vec<String>,
     #[serde(default)]
     pub playstyle_notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_notes: Option<SkillNotes>,
     /// 官方基础属性（dotaconstants 生成；手工条目可为 None）。
     #[serde(default)]
     pub attributes: Option<HeroAttributes>,
@@ -322,6 +340,9 @@ pub struct ItemProgression {
 #[derive(Debug, Clone)]
 pub struct MetaStore {
     data: MetaData,
+    guides: std::sync::Arc<GuideBook>,
+    lanes: HashMap<String, HashMap<Lane, LaneProfile>>,
+    fights: std::sync::Arc<fights::Fights>,
     /// 用户段位偏好（1..=8：1 Herald … 7 Divine, 8 Immortal），
     /// 设置后总体胜率优先取该段胜率（该段无样本时回退总体），避免用全段混合口径误导。
     bracket: Option<u8>,
@@ -329,7 +350,13 @@ pub struct MetaStore {
 
 impl MetaStore {
     pub fn from_data(data: MetaData) -> Self {
-        Self { data, bracket: None }
+        Self {
+            data,
+            guides: Default::default(),
+            lanes: HashMap::new(),
+            fights: Default::default(),
+            bracket: None,
+        }
     }
 
     pub fn set_bracket(&mut self, bracket: Option<u8>) {
@@ -342,14 +369,36 @@ impl MetaStore {
 
     /// 有效胜率：段位偏好命中且该段有样本时用分段胜率，否则用总体胜率。
     pub fn win_rate_for(&self, stats: &HeroStats) -> Option<f64> {
-        if let Some(b) = self.bracket {
-            if let Some(v) = stats.bracket_win_rates.get((b - 1) as usize) {
-                if *v > 0.0 {
-                    return Some(*v);
-                }
+        self.win_rate_sample(stats, false).map(|sample| sample.rate)
+    }
+
+    pub fn win_rate_sample(&self, stats: &HeroStats, turbo: bool) -> Option<WinRateSample> {
+        if turbo {
+            if let Some(rate) = stats.turbo_win_rate {
+                return Some(WinRateSample {
+                    rate,
+                    label: "Turbo胜率".into(),
+                    picks: (stats.turbo_pick > 0).then_some(stats.turbo_pick),
+                });
+            }
+        } else if let Some(b) = self.bracket {
+            if let Some(&rate) = stats
+                .bracket_win_rates
+                .get((b - 1) as usize)
+                .filter(|&&v| v > 0.0)
+            {
+                return Some(WinRateSample {
+                    rate,
+                    label: format!("段位{b}胜率"),
+                    picks: None, // 当前同步只保存各段胜率。
+                });
             }
         }
-        stats.win_rate
+        Some(WinRateSample {
+            rate: stats.win_rate?,
+            label: "总体胜率".into(),
+            picks: (stats.pub_pick > 0).then_some(stats.pub_pick),
+        })
     }
 
     pub fn load_from_str(text: &str) -> Result<Self> {
@@ -361,12 +410,51 @@ impl MetaStore {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read meta file {}", path.display()))?;
-        Self::load_from_str(&text)
-            .with_context(|| format!("load meta file {}", path.display()))
+        let mut store = Self::load_from_str(&text)
+            .with_context(|| format!("load meta file {}", path.display()))?;
+        let lanes = path.with_file_name("pro_lanes.json");
+        let guides = path.with_file_name("hero_guides.json");
+        if guides.is_file() {
+            match std::fs::read(&guides)
+                .map_err(anyhow::Error::from)
+                .and_then(|data| GuideBook::parse(&data, &store))
+            {
+                Ok(book) => store.guides = std::sync::Arc::new(book),
+                Err(err) => eprintln!("[meta] 跳过英雄教学 {} {err}", guides.display()),
+            }
+        }
+        if lanes.is_file() {
+            if let Err(err) = store.load_lanes(&lanes) {
+                eprintln!("[meta] 跳过赛事参考 {} {err}", lanes.display());
+            }
+            let fights = path.with_file_name("pro_fights.json");
+            if fights.is_file() {
+                if let Err(err) = std::fs::read(&fights)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|data| store.set_fights(&data))
+                {
+                    eprintln!("[meta] 跳过交战参考 {} {err}", fights.display());
+                }
+            }
+            let rotations = path.with_file_name("pro_rotations.json");
+            if rotations.is_file() {
+                if let Err(err) = std::fs::read(&rotations)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|data| store.set_rotations(&data))
+                {
+                    eprintln!("[meta] 跳过转线参考 {} {err}", rotations.display());
+                }
+            }
+        }
+        Ok(store)
     }
 
     pub fn data(&self) -> &MetaData {
         &self.data
+    }
+
+    pub fn guides(&self) -> &std::sync::Arc<GuideBook> {
+        &self.guides
     }
 
     pub fn patch_version(&self) -> &str {
@@ -448,30 +536,14 @@ impl MetaStore {
             }
             let mut score = 0.0f64;
             let mut reasons: Vec<String> = Vec::new();
-            if let Some(stats) = &hero.stats {
-                // 基础胜率口径：Turbo 专属 > 段位偏好分段胜率 > 总体胜率。
-                let bracket_hit = self.bracket.is_some_and(|b| {
-                    stats
-                        .bracket_win_rates
-                        .get((b - 1) as usize)
-                        .map(|v| *v > 0.0)
-                        .unwrap_or(false)
-                });
-                let (wr, wr_label): (Option<f64>, String) = if is_turbo {
-                    (stats.turbo_win_rate.or(stats.win_rate), "Turbo胜率".to_string())
-                } else if bracket_hit {
-                    (
-                        self.win_rate_for(stats),
-                        format!("段位{}胜率", self.bracket.unwrap()),
-                    )
-                } else {
-                    (self.win_rate_for(stats), "总体胜率".to_string())
-                };
-                if let Some(wr) = wr {
-                    score += (wr - 0.5) * 40.0;
-                    if wr >= 0.53 {
-                        reasons.push(format!("{wr_label}{:.1}%", wr * 100.0));
-                    }
+            if let Some(sample) = hero
+                .stats
+                .as_ref()
+                .and_then(|s| self.win_rate_sample(s, is_turbo))
+            {
+                score += (sample.rate - 0.5) * 40.0;
+                if sample.rate >= 0.53 {
+                    reasons.push(format!("{}{:.1}%", sample.label, sample.rate * 100.0));
                 }
             }
             // 对抗均值（仅统计有样本的对手）+ 最佳一条作理由。
@@ -851,6 +923,40 @@ mod tests {
     }
 
     #[test]
+    fn win_rate_labels_and_sample_sizes_follow_the_selected_population() {
+        let mut store = MetaStore::load_from_str(SAMPLE).unwrap();
+        let mut stats = HeroStats {
+            win_rate: Some(0.481),
+            pub_pick: 7000,
+            bracket_win_rates: vec![0.51],
+            ..Default::default()
+        };
+        store.set_bracket(Some(1));
+        let bracket = store.win_rate_sample(&stats, false).unwrap();
+        assert_eq!(
+            (bracket.label.as_str(), bracket.rate, bracket.picks),
+            ("段位1胜率", 0.51, None)
+        );
+        let fallback = store.win_rate_sample(&stats, true).unwrap();
+        assert_eq!(
+            (fallback.label.as_str(), fallback.picks),
+            ("总体胜率", Some(7000))
+        );
+        stats.turbo_pick = 300;
+        stats.turbo_win_rate = Some(0.45);
+        let turbo = store.win_rate_sample(&stats, true).unwrap();
+        assert_eq!(
+            (turbo.label.as_str(), turbo.rate, turbo.picks),
+            ("Turbo胜率", 0.45, Some(300))
+        );
+        store.set_bracket(Some(8));
+        assert_eq!(
+            store.win_rate_sample(&stats, false).unwrap().label,
+            "总体胜率"
+        );
+    }
+
+    #[test]
     fn loads_workspace_meta_file() {
         // 仓库内 data/meta_current.json（sync_meta.py 生成）应能被当前 schema 加载，
         // 且包含完整英雄/装备条目（防 schema 漂移把字段吞掉）。
@@ -866,6 +972,12 @@ mod tests {
         assert!(!am.abilities.is_empty());
         let bfury = store.item("bfury").expect("bfury present");
         assert!(bfury.cost.unwrap_or(0) > 0);
+        // 有内部估值的掉落物、共享物品不能当成商店购买选项。
+        for name in ["royale_with_cheese", "tango_single", "refresher_shard"] {
+            assert!(!store.is_valid_item(name), "{name}");
+        }
+        assert!(store.is_valid_item("ward_observer"));
+        assert!(store.is_valid_item("boots"));
         assert!(store.check_progression_against_whitelist().is_empty());
         // 动态统计层已并入同一文件时应可查（sync_stats.py 生成后）。
         if store.hero_stats("npc_dota_hero_antimage").is_some() {

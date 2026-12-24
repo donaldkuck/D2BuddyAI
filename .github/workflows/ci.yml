@@ -18,20 +18,60 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux audio dev libraries (cpal/ALSA)
+      - name: Install Linux audio and window capture libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config
+          sudo apt-get install -y libasound2-dev libdbus-1-dev libxcb1-dev libxcb-randr0-dev pkg-config
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Test Windows overlay
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\scripts\build-overlay.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $check = Start-Process .\target\d2-overlay.exe -ArgumentList '--check' -Wait -PassThru
+          exit $check.ExitCode
+
+      - name: Test macOS overlay
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p target
+          clang -fobjc-arc -framework Cocoa scripts/Overlay.m -o target/d2-overlay-mac
+          target/d2-overlay-mac --check
+
       - name: Run tests (default features)
         run: cargo test --workspace
 
-      - name: Build release binary with local voice pipeline
-        run: cargo build --release -p d2buddy-app --features voice-local
+      - name: Check bundled hero and ability coverage offline
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/sync_meta.py --check
+          python3 scripts/check_hero_guides.py
+
+      - name: Test match replays, vision and local mock endpoint
+        run: cargo test -p d2buddy-app -p d2buddy-vision --features d2buddy-app/voice-vision,d2buddy-app/replay
+
+      - name: Build and smoke test Windows text coach
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --release -p d2buddy-app
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/package_windows.py
+
+      - name: Upload Windows portable coach
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: D2Buddy-Windows-portable
+          path: target/windows-portable/
+          if-no-files-found: error
+
+      - name: Build release binary with voice, vision and replays
+        run: cargo build --release -p d2buddy-app --features voice-local,voice-vision,replay
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4

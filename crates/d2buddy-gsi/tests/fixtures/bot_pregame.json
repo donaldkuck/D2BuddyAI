@@ -1,0 +1,62 @@
+{
+  "map": {
+    "clock_time": -85,
+    "game_state": "DOTA_GAMERULES_STATE_PRE_GAME"
+  },
+  "player": {
+    "kills": 0,
+    "deaths": 0,
+    "assists": 0,
+    "team_name": "radiant",
+    "gold": 540,
+    "gpm": 0
+  },
+  "hero": {
+    "name": "npc_dota_hero_obsidian_destroyer",
+    "level": 1,
+    "alive": true,
+    "health": 620,
+    "max_health": 620,
+    "mana": 435,
+    "max_mana": 435
+  },
+  "abilities": {
+    "ability0": {
+      "name": "obsidian_destroyer_arcane_orb",
+      "level": 0,
+      "can_cast": false,
+      "passive": false,
+      "ability_active": true,
+      "cooldown": 0,
+      "max_cooldown": 0,
+      "ultimate": false
+    },
+    "ability1": {
+      "name": "obsidian_destroyer_astral_imprisonment",
+      "level": 0,
+      "can_cast": false,
+      "passive": false,
+      "ability_active": true,
+      "cooldown": 0,
+      "max_cooldown": 0,
+      "ultimate": false
+    }
+  },
+  "items": {
+    "slot0": {
+      "name": "empty"
+    },
+    "teleport0": {
+      "name": "item_tpscroll",
+      "purchaser": 0,
+      "item_level": 1,
+      "can_cast": false,
+      "cooldown": 82,
+      "max_cooldown": 101,
+      "passive": false,
+      "item_charges": 1,
+      "charges": 1
+    }
+  },
+  "draft": {}
+}

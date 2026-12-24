@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>个人成长 · D2Buddy</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d141c;color:#edf3f7;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1100px;margin:auto;padding:34px 22px}
+header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{border-bottom:1px solid #293846;padding-bottom:22px}strong{letter-spacing:2px}strong:before{content:"";display:inline-block;background:#6ce1bd;width:13px;height:13px;transform:rotate(45deg);margin:0 14px 0 4px}
+h1{font-size:34px;letter-spacing:1px;margin:32px 0 4px}h2{font-size:17px;margin:0}p{margin:6px 0;color:#a6b6c7}
+button,select{font:inherit;cursor:pointer;color:inherit;border:1px solid #36495c;background:#182330;border-radius:8px;padding:8px 14px}button:hover,select:hover{border-color:#6ce1bd}
+select{margin-left:8px;max-width:180px}label,small,th{color:#adbed0;font-weight:400;font-size:13px}nav{justify-content:flex-start;margin:24px 0 16px}
+section,.card{border-radius:14px;background:#151f2a;border:1px solid #263746;padding:22px;margin-bottom:16px}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.card{text-align:left;min-width:0}.card b{display:block;font-size:30px;margin:6px 0}.card[aria-pressed=true]{background:#173632;border-color:#5ddaba}
+#status,.green{color:#72e5bf}.amber{color:#ffca81!important}#empty{text-align:center;padding:65px 16px;background:radial-gradient(ellipse at top,#1a373a,#151f2a 80%)}#empty h2{font-size:24px}#empty button{margin-top:22px;background:#76e4c3;color:#10241f;font-weight:650}
+#chart{display:flex;align-items:stretch;gap:5px;height:245px;margin:18px 0;background:repeating-linear-gradient(to top,transparent 0 48px,#273744 48px 49px)}
+.bar{flex:1;display:flex;flex-direction:column;justify-content:end;align-items:center;min-width:0;font-size:13px}.bar i{background:#528c89;width:66%;max-width:58px;border-radius:5px 5px 0 0}.bar:last-child i{background:#72e5bf}.bar span{margin-bottom:4px}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;margin-top:12px}td,th{padding:11px 9px;border-bottom:1px solid #293846}td:first-child,th:first-child{text-align:left}#table{max-height:350px}footer{color:#93a7bc;font-size:13px;margin:18px 0}
+@media(max-width:700px){main{padding:18px 12px}#metrics{grid-template-columns:1fr 1fr;gap:8px}.card{margin-bottom:4px;padding:12px}.card b{font-size:24px}section{padding:14px;margin-top:12px}nav{gap:8px}select{padding:6px;margin-left:4px}#chart{gap:2px}.bar{font-size:11px}header{gap:6px}#status{display:block}}
+#training{background:linear-gradient(110deg,#12352f,#15242f);display:grid;grid-template-columns:1fr 1fr;gap:16px}
+#training b{display:block;font-size:19px;margin:5px 0}
+#training p{font-size:13px;margin:0}
+@media(max-width:700px){#training{grid-template-columns:1fr}}
+</style>
+<main>
+<header><strong>D2BUDDY</strong><div class="row"><span id="status"></span><button id="toggle"></button></div></header>
+<h1>个人成长</h1><p id="sub"></p>
+<section id="empty" hidden><h2>还没有已结算的练习记录</h2><p>接入 GSI 后告诉教练你打几号位，完成一局常规对局。<br>再次双击「成长看板.command」即可更新。</p><button id="preview">用示例数据看看</button></section>
+<div id="panel" hidden>
+<nav><label>版本<select id="patch"></select></label><label>英雄<select id="hero"></select></label><label>位置<select id="lane"></select></label><label>装备<select id="item"></select></label></nav>
+<section id="training">
+<div><small>下局训练目标</small><b id="goal"></b><p id="why"></p></div>
+<div><small>最近一局 · 对照上局目标</small><b id="result"></b><p id="rate"></p></div>
+</section>
+<div id="metrics"></div>
+<section><div class="row"><h2 id="title"></h2><small id="range"></small></div><div id="chart"></div><p id="tip"></p></section>
+<section><div class="row"><h2>逐局记录</h2><small>最新在前 · 空缺用 — 表示</small></div><div class="scroll" id="table"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div></section>
+</div>
+<footer>仅供本机查看 · 以档案记录顺序排列 · 装备时间为首次观测到携带的时间，不能推断购买时间。</footer>
+</main>
+<script>
+const historyRows=/*HISTORY*/[];
+const $=id=>document.getElementById(id);
+const example=Array.from({length:18},(_,i)=>({
+ number:i+1,patch:"示例版",hero:i%3===0?"敌法师":"大地之灵",lane:i%3===0?"一号位":i%5===0?"四号位":"中单",
+ five:12+i%7+i,ten:i===11?null:26+i+(i*3)%11,deaths:[3,2,1,2,0][i%5],
+ items:i%3===0?{"动力鞋":440-i*6}:{"魔瓶":150-i*4,"魔棒":330-i*3},
+ drill:i%4===1?"注意退路":"转场前接线"
+}));
+let demo=false,rows=[],metric="ten";
+const add=(parent,tag,text)=>{const el=document.createElement(tag);el.textContent=text;parent.append(el);return el};
+function options(id,values,keep=false){
+ const el=$(id),old=el.value;
+ el.replaceChildren(...[...new Set(values)].map(v=>new Option(v,v)));
+ if(keep&&values.includes(old))el.value=old;
+}
+function start(flag){
+ demo=flag; rows=demo?example:historyRows;
+ $("status").textContent=demo?"示例数据 · 非个人战绩":"本地档案";$("status").className=demo?"amber":"";
+ $("toggle").textContent=demo?"返回个人档案":"查看示例";
+ $("panel").hidden=!rows.length;$("empty").hidden=!!rows.length;
+ $("sub").textContent=rows.length?"共 "+rows.length+" 条记录 · 同版本、同英雄、同位置比较":"完成对局后，从这里跟踪补刀、阵亡和装备节奏。";
+ if(!rows.length)return;
+ options("patch",rows.map(r=>r.patch).reverse());filter("patch");
+}
+function filter(from){
+ const patch=rows.filter(r=>r.patch===$("patch").value);
+ if(from==="patch")options("hero",patch.map(r=>r.hero).reverse());
+ const hero=patch.filter(r=>r.hero===$("hero").value);
+ if(from==="patch"||from==="hero")options("lane",hero.map(r=>r.lane).reverse());
+ const games=hero.filter(r=>r.lane===$("lane").value);
+ if(from!=="item"){
+ const items=games.flatMap(r=>Object.keys(r.items)).reverse();
+ options("item",items.length?items:["无记录"],true);$("item").disabled=!items.length;
+ }
+ render(games);
+}
+const fmt=(v,k)=>v==null?"—":k==="item"?Math.floor(v/60)+":"+String(v%60).padStart(2,"0"):String(v);
+// Only the preceding game in this patch / hero / role group sets the next target.
+function target(r){
+ if(!r)return null;
+ const support=["四号位","五号位"].includes(r.lane);
+ if(support || r.deaths>=2 || r.drill==="注意退路"){
+   if(!Number.isFinite(r.deaths))return null;
+   const n=Math.max(0,r.deaths-1);
+   return {key:"deaths",n,label:"10 分钟阵亡不超过 "+n+" 次",why:"比本局少一次，零阵亡时保持。越线前先看退路。"};
+ }
+ const key=r.drill==="前五分钟正补"?"five":r.drill==="转场前接线"?"ten":Number.isFinite(r.ten)?"ten":"five";
+ if(!Number.isFinite(r[key]))return null;
+ const step=r.drill==="—"?0:1,n=r[key]+step;
+ return {key,n,label:(key==="five"?"5":"10")+" 分钟正补至少 "+n+" 个",
+   why:step?"比本局多一个正补，优先收安全线。":"保持本局正补节奏，转场前确认有人接线。"};
+}
+function evaluate(previous,current){
+ const goal=target(previous);
+ if(!goal)return {label:previous?"无法评估":"首局建档"};
+ const actual=current[goal.key];
+ if(!Number.isFinite(actual))return {label:"无法评估",goal};
+ const met=goal.key==="deaths"?actual<=goal.n:actual>=goal.n;
+ return {met,goal,label:met?"达标":"未达标",actual};
+}
+function training(games){
+ const next=target(games.at(-1));
+ $("goal").textContent=next?.label??"等待有效读数";
+ $("why").textContent=next?.why??"缺少当前练习对应的整分钟数据。";
+ const results=games.map((r,i)=>evaluate(games[i-1],r));
+ const last=results.at(-1);
+ $("result").textContent=last.label+(last.met==null?"":" · 实际 "+last.actual);
+ $("result").className=last.met==null?"":last.met?"green":"amber";
+ const counted=results.filter(x=>x.met!=null);
+ $("rate").textContent=(last.goal?last.goal.label+"。":"")+(counted.length?
+  "累计达标 "+counted.filter(x=>x.met).length+" / "+counted.length+" 局，缺失不计。":"暂无可评估对局。");
+ return results;
+}
+function render(games){
+ const results=training(games);
+ const keys={five:"5 分钟正补",ten:"10 分钟正补",deaths:"10 分钟阵亡",item:$("item").disabled?"装备时间":$("item").value+" · 首次携带"};
+ const value=(r,k)=>k==="item"?r.items[$("item").value]:r[k];
+ $("metrics").replaceChildren();
+ for(const [k,label] of Object.entries(keys)){
+ const recent=value(games.at(-1),k),prior=games.slice(0,-1).map(r=>value(r,k)).filter(Number.isFinite).slice(-5);
+ const card=add($("metrics"),"button","");card.className="card";card.setAttribute("aria-pressed",metric===k);
+ add(card,"small",label);add(card,"b",fmt(recent,k));
+ let note=recent==null?"最近一局缺失":"暂无历史对照";
+ if(prior.length&&recent!=null){
+ const delta=+(recent-prior.reduce((a,b)=>a+b,0)/prior.length).toFixed(1);
+ note="较前 "+prior.length+" 局均值 "+(delta>0?"+":"")+delta+(k==="item"?" 秒":"");
+ }
+ add(card,"small",note);card.onclick=()=>{metric=k;render(games)};
+ }
+ const shown=games.slice(innerWidth<700?-6:-12),vals=shown.map(r=>value(r,metric));
+ $("title").textContent=keys[metric]+"趋势";$("range").textContent="最近 "+shown.length+" 局 / 共 "+games.length+" 局";
+ const max=Math.max(1,...vals.filter(Number.isFinite));$("chart").replaceChildren();
+ shown.forEach((r,i)=>{
+ const bar=add($("chart"),"div","");bar.className="bar";add(bar,"span",fmt(vals[i],metric));
+ const col=add(bar,"i","");col.style.height=(vals[i]==null?0:Math.max(2,vals[i]*178/max))+"px";add(bar,"small","#"+r.number);
+ });
+ $("tip").textContent=!vals.some(Number.isFinite)?"这段记录没有可用读数，旧档案不会补零。":metric==="item"?"只比较前 15 分钟内连续观测到的同一件装备。":metric==="deaths"?"取第 10 分钟记分板累计阵亡次数。":"取整分钟的正补数。辅助位请结合分工看待补刀变化。";
+ $("head").replaceChildren();$("body").replaceChildren();
+ for(const name of ["档案序号",...Object.values(keys),"练习方向","目标结果"])add($("head"),"th",name);
+ for(let i=games.length-1;i>=0;i--){
+ const r=games[i];
+ const tr=add($("body"),"tr","");add(tr,"td","#"+r.number);
+ for(const k of Object.keys(keys))add(tr,"td",fmt(value(r,k),k));add(tr,"td",r.drill);
+ const cell=add(tr,"td",results[i].label);
+ cell.title=results[i].goal?.label??"无可对照目标";
+ cell.className=results[i].met==null?"":results[i].met?"green":"amber";
+ }
+ $("table").scrollTop=0;
+}
+for(const id of ["patch","hero","lane","item"])$(id).onchange=()=>{if(id==="item")metric="item";filter(id)};
+$("toggle").onclick=()=>start(!demo);$("preview").onclick=()=>start(true);
+window.onresize=()=>{if(rows.length)filter("item")};
+start(false);
+</script></html>

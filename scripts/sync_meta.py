@@ -10,8 +10,7 @@
 - abilities.json：技能说明、冷却与耗蓝（按等级数组）、伤害类型等
 
 生成规则：
-- 装备表只收可购买条目（cost>0、非 recipe_*、有 dname）；装备价格/属性
-  与技能文本不存在大模型幻觉空间——prompt 只能引用生成结果。
+- 装备明细保留有标价的物品和免费眼。推荐白名单另行排除不可购买和已废弃的条目。
 - 英雄 abilities 按常量名前缀（短名_）归集，过滤天赋/空技能；
   `ultimate` 为启发式（首级冷却 ≥50s），源数据没有大招字段。
 - 已有手工策展字段（tier/win_rate/recent_change/出装/克制/打法笔记/
@@ -45,6 +44,20 @@ DEFAULT_CONSTANTS = {
 # 包内已有、但手工策展里没有官方字段的英雄也保留这些 overlay 字段（缺省补空）。
 OVERLAY_LIST_FIELDS = ["primary_roles", "counters", "good_against"]
 OVERLAY_TEXT_FIELDS = ["display_name", "recent_change", "playstyle_notes"]
+
+# dotaconstants 的 cost 也包含掉落物和过期物品的内部估值。按 7.42a 游戏文件
+# scripts/npc/items.txt 核对，更新版本时复查这部分。保留明细供识别已持有物品。
+NON_SHOP_ITEMS = {
+    # ItemPurchasable = 0 或 IsObsolete = 1
+    "aghanims_shard_roshan", "angels_demise", "cheese", "cornucopia", "courier",
+    "eternal_shroud", "flying_courier", "helm_of_the_overlord", "javelin",
+    "necronomicon", "necronomicon_2", "necronomicon_3", "pocket_roshan",
+    "refresher_shard", "royale_with_cheese", "stout_shield", "tango_single",
+    "tome_of_knowledge", "trident", "ultimate_scepter_roshan", "ward_dispenser",
+    "wraith_pact",
+    # 当前客户端已无此条目
+    "diffusal_blade_2",
+}
 
 
 def fetch_json(url: str):
@@ -105,7 +118,8 @@ def build_items(raw_items: dict) -> dict:
 
 def build_hero_abilities(short_name: str, raw_abilities: dict) -> list[dict]:
     out = []
-    prefix = short_name + "_"
+    # 沙王的单位代号为 sand_king，Valve 的技能代号使用 sandking_ 前缀。
+    prefix = ("sandking" if short_name == "sand_king" else short_name) + "_"
     for key, ab in raw_abilities.items():
         if not key.startswith(prefix):
             continue
@@ -182,6 +196,8 @@ def build_meta(constants: dict, existing: dict) -> dict:
             },
             "abilities": build_hero_abilities(short, constants["abilities"]),
         }
+        if overlay.get("skill_notes"):
+            entry["skill_notes"] = overlay["skill_notes"]
         heroes[name] = entry
     return {
         "patch_version": existing.get("patch_version") or "unknown",
@@ -190,7 +206,7 @@ def build_meta(constants: dict, existing: dict) -> dict:
             **DEFAULT_CONSTANTS,
             **(existing.get("global_constants") or {}),
         },
-        "valid_items": sorted(items.keys()),
+        "valid_items": sorted(items.keys() - NON_SHOP_ITEMS),
         "heroes": heroes,
         "items": items,
         # 动态统计（sync_stats.py 维护）原样保留。
@@ -206,6 +222,8 @@ def check_meta(meta: dict) -> list[str]:
     valid = set(meta.get("valid_items", []))
     if not valid:
         errors.append("valid_items 为空")
+    if invalid := valid & NON_SHOP_ITEMS:
+        errors.append(f"valid_items 含不可购买或已废弃物品 {sorted(invalid)}")
     items_map = meta.get("items") or {}
     if items_map:
         for name in valid:
@@ -217,6 +235,14 @@ def check_meta(meta: dict) -> list[str]:
     if len(heroes) < 100:
         errors.append(f"heroes 过少（{len(heroes)} 名），疑似未完整同步")
     for hero, entry in heroes.items():
+        if not entry.get("abilities"):
+            errors.append(f"{hero}: 缺少技能，检查单位名称与技能前缀")
+        notes = entry.get("skill_notes")
+        if notes and notes.get("patch") == meta.get("patch_version"):
+            known = {a["name"] for a in entry.get("abilities", []) if a.get("description")}
+            for skill, tip in notes.get("tips", {}).items():
+                if skill not in known or not tip.strip():
+                    errors.append(f"{hero}: 技能笔记 {skill} 缺少对应机制或指导内容")
         prog = entry.get("item_progression") or {}
         for bucket in ("early", "core", "situational"):
             for item in prog.get(bucket, []):

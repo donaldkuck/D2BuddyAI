@@ -11,16 +11,25 @@
 //! GUI（托盘/浮动卡片/复盘面板）与全双工语音在 Phase 2 落地；Phase 1 先以
 //! 控制台文本输出走通采集 -> 差分 -> 知识库 -> 提示 的完整数据闭环。
 
+mod coach;
+#[cfg(feature = "replay")]
+mod replay;
+mod vision;
+#[cfg(feature = "voice-local")]
+use coach::build_question_prompt;
+use coach::GameContext;
+#[cfg(test)]
+mod coach_review;
+#[cfg(feature = "voice-local")]
+mod speech;
+#[cfg(feature = "voice-local")]
+use speech::{voice_respond, InterruptSlot, Output, Question};
+
 use anyhow::{bail, Context, Result};
-use d2buddy_core::{
-    GameEvent, GameSnapshot, PeriodicAdvisor, StateMachine, TriggerConfig, STATE_HERO_SELECTION,
-    STATE_POST_GAME,
-};
 use d2buddy_gsi::GsiPayload;
-use d2buddy_llm::{
-    build_bp_chat_prompt, build_live_chat_prompt, build_postgame_chat_prompt, ChatPrompt, HttpLlm,
-    HttpLlmConfig, MockLlm, TextLlm, UnconfiguredLlm,
-};
+#[cfg(test)]
+use d2buddy_llm::ChatPrompt;
+use d2buddy_llm::{HttpLlm, HttpLlmConfig, MockLlm, TextLlm, UnconfiguredLlm};
 use d2buddy_meta::MetaStore;
 use serde::Deserialize;
 use std::io::Write;
@@ -84,12 +93,19 @@ impl Default for LlmConfig {
 struct AppConfig {
     #[serde(default = "default_gsi_port")]
     gsi_port: u16,
+    #[serde(default)]
+    coach_mode: coach::CoachMode,
     /// 游戏模式口径："auto"（用 GSI 推送，未推送按排位）| "turbo" | "ranked" | "allpick"。
     #[serde(default)]
     game_mode: Option<String>,
     /// 玩家段位偏好（1=先锋 … 7=神话，8=冠绝）：胜率统计优先取该分段口径。
     #[serde(default)]
     stats_bracket: Option<u8>,
+    /// 留空仅在本次运行保存最近的训练分类。
+    #[serde(default)]
+    practice_path: Option<PathBuf>,
+    #[serde(default)]
+    auto_dashboard: bool,
     #[serde(default = "default_meta_path")]
     meta_path: String,
     #[serde(default)]
@@ -112,8 +128,11 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             gsi_port: default_gsi_port(),
+            coach_mode: coach::CoachMode::default(),
             game_mode: None,
             stats_bracket: None,
+            practice_path: None,
+            auto_dashboard: false,
             meta_path: default_meta_path(),
             llm: LlmConfig::default(),
             voice: d2buddy_voice::VoiceConfig::default(),
@@ -125,6 +144,12 @@ impl Default for AppConfig {
 #[derive(Debug, Default)]
 struct Args {
     demo: bool,
+    replay: Option<PathBuf>,
+    study_lanes: bool,
+    gsi_dump: Option<PathBuf>,
+    gsi_replay: Option<PathBuf>,
+    watch_dota: bool,
+    check_gsi: bool,
     print_gsi_cfg: bool,
     install_gsi_cfg: bool,
     verbose_snapshots: bool,
@@ -137,9 +162,12 @@ struct Args {
     voice_chat_wav: Option<PathBuf>,
     voice_mic: bool,
     voice_listen: bool,
+    voice_input: Option<PathBuf>,
     voice_kws_test: Option<PathBuf>,
     vision_test: bool,
     vision_save: Option<PathBuf>,
+    vision_input: Option<PathBuf>,
+    vision_provider: Option<String>,
     wake_word: Option<String>,
     game_mode: Option<String>,
     with_gsi: bool,
@@ -161,6 +189,18 @@ fn parse_args() -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--demo" => args.demo = true,
+            "--replay" => {
+                args.replay = Some(PathBuf::from(
+                    it.next().context("--replay 需要 .dem 路径或 latest")?,
+                ))
+            }
+            "--study-lanes" => args.study_lanes = true,
+            "--gsi-dump" => args.gsi_dump = Some(it.next().context("--gsi-dump DIR")?.into()),
+            "--gsi-replay" => {
+                args.gsi_replay = Some(it.next().context("--gsi-replay FILE")?.into())
+            }
+            "--watch-dota" => args.watch_dota = true,
+            "--check-gsi" => args.check_gsi = true,
             "--print-gsi-cfg" => args.print_gsi_cfg = true,
             "--install-gsi-cfg" => args.install_gsi_cfg = true,
             "--verbose-snapshots" => args.verbose_snapshots = true,
@@ -171,88 +211,194 @@ fn parse_args() -> Result<Args> {
                 args.meta = Some(PathBuf::from(it.next().context("--meta needs a path")?));
             }
             "--port" => {
-                let v: u16 = it.next().context("--port needs a number")?.parse().context("bad --port")?;
+                let v: u16 = it
+                    .next()
+                    .context("--port needs a number")?
+                    .parse()
+                    .context("bad --port")?;
                 args.port = Some(v);
             }
             "--voice-tts" => {
                 args.voice_tts_text = Some(it.next().context("--voice-tts needs text")?);
             }
             "--voice-asr" => {
-                args.voice_asr_wav = Some(PathBuf::from(it.next().context("--voice-asr needs a wav path")?));
+                args.voice_asr_wav = Some(PathBuf::from(
+                    it.next().context("--voice-asr needs a wav path")?,
+                ));
             }
             "--voice-chat" => {
-                args.voice_chat_wav = Some(PathBuf::from(it.next().context("--voice-chat needs a wav path")?));
+                args.voice_chat_wav = Some(PathBuf::from(
+                    it.next().context("--voice-chat needs a wav path")?,
+                ));
             }
             "--voice-mic" => args.voice_mic = true,
             "--voice-listen" => args.voice_listen = true,
+            "--voice-input" => {
+                args.voice_input = Some(PathBuf::from(
+                    it.next().context("--voice-input needs a wav path")?,
+                ));
+            }
             "--voice-kws-test" => {
-                args.voice_kws_test = Some(PathBuf::from(it.next().context("--voice-kws-test needs a wav path")?));
+                args.voice_kws_test = Some(PathBuf::from(
+                    it.next().context("--voice-kws-test needs a wav path")?,
+                ));
             }
             "--vision-test" => args.vision_test = true,
+            "--vision-input" => {
+                args.vision_input = Some(PathBuf::from(
+                    it.next().context("--vision-input needs an image path")?,
+                ));
+            }
+            "--vision-provider" => {
+                args.vision_provider = Some(
+                    it.next()
+                        .context("--vision-provider needs local_cv or vlm")?,
+                );
+            }
             "--vision-save" => {
-                args.vision_save = Some(PathBuf::from(it.next().context("--vision-save needs a png path")?));
+                args.vision_save = Some(PathBuf::from(
+                    it.next().context("--vision-save needs a png path")?,
+                ));
             }
             "--wake-word" => {
-                args.wake_word = Some(it.next().context("--wake-word needs a phrase (e.g. \"hey buddy\")")?);
+                args.wake_word = Some(
+                    it.next()
+                        .context("--wake-word needs a phrase (e.g. \"hey buddy\")")?,
+                );
             }
             "--game-mode" => {
-                args.game_mode = Some(it.next().context("--game-mode needs turbo|ranked|allpick|auto")?);
+                args.game_mode = Some(
+                    it.next()
+                        .context("--game-mode needs turbo|ranked|allpick|auto")?,
+                );
             }
             "--with-gsi" => args.with_gsi = true,
             "--voice-bench" => args.voice_bench = true,
             "--voice-mic-seconds" => {
-                args.voice_mic_seconds = Some(it.next().context("--voice-mic-seconds needs a number")?.parse().context("bad --voice-mic-seconds")?);
+                args.voice_mic_seconds = Some(
+                    it.next()
+                        .context("--voice-mic-seconds needs a number")?
+                        .parse()
+                        .context("bad --voice-mic-seconds")?,
+                );
             }
             "--voice-mic-loop" => {
-                args.voice_mic_loop = Some(it.next().context("--voice-mic-loop needs a number")?.parse().context("bad --voice-mic-loop")?);
+                args.voice_mic_loop = Some(
+                    it.next()
+                        .context("--voice-mic-loop needs a number")?
+                        .parse()
+                        .context("bad --voice-mic-loop")?,
+                );
             }
             "--models-dir" => {
-                args.models_dir = Some(PathBuf::from(it.next().context("--models-dir needs a path")?));
+                args.models_dir = Some(PathBuf::from(
+                    it.next().context("--models-dir needs a path")?,
+                ));
             }
             "--tts-sid" => {
-                args.tts_sid = Some(it.next().context("--tts-sid needs a number")?.parse().context("bad --tts-sid")?);
+                args.tts_sid = Some(
+                    it.next()
+                        .context("--tts-sid needs a number")?
+                        .parse()
+                        .context("bad --tts-sid")?,
+                );
             }
             "--tts-backend" => {
-                args.tts_backend = Some(it.next().context("--tts-backend needs melo|kokoro")?);
+                args.tts_backend =
+                    Some(it.next().context("--tts-backend needs piper|melo|kokoro")?);
             }
             "--tts-speed" => {
-                args.tts_speed = Some(it.next().context("--tts-speed needs a number (e.g. 0.75)")?.parse().context("bad --tts-speed")?);
+                args.tts_speed = Some(
+                    it.next()
+                        .context("--tts-speed needs a number (e.g. 0.75)")?
+                        .parse()
+                        .context("bad --tts-speed")?,
+                );
             }
             "--playback-sink" => {
                 args.playback_sink = Some(it.next().context("--playback-sink needs device|null")?);
             }
             "--output-wav" => {
-                args.output_wav = Some(PathBuf::from(it.next().context("--output-wav needs a path")?));
+                args.output_wav = Some(PathBuf::from(
+                    it.next().context("--output-wav needs a path")?,
+                ));
             }
             "--play" => args.play = true,
             "-h" | "--help" => {
-                println!("D2Buddy AI (Phase 1)\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nLOCAL VOICE POC (build with --features voice-local):\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  --vision-test                                             capture game window minimap now (build --features voice-vision)\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n");
+                println!("D2Buddy AI (Phase 1)\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--watch-dota | --gsi-dump DIR | --gsi-replay FILE | --check-gsi | --print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nLOCAL VOICE POC (build with --features voice-local):\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n    [--voice-input FILE.wav] [--output-wav LAST.wav]        replay through the listener without a microphone\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  [--tts-backend kokoro|piper|melo] [--tts-speed RATE]\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n\nREPLAY (--features replay):\n  --replay FILE.dem | latest                Offline macro coach, no network or capture\n    --study-lanes                           Export early lane observations as JSON\n\nVISION (live capture or VLM requires --features voice-vision):\n  --vision-test [--vision-input FILE | --vision-save FILE.png] [--vision-provider local_cv|vlm]\n    Analyze one foreground game window or replay a saved frame. VLM sends the image to the configured endpoint.\n");
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}"),
         }
     }
+    if args.study_lanes && args.replay.is_none() {
+        bail!("--study-lanes 需要与 --replay FILE.dem 一起使用");
+    }
+    let recording = args.gsi_dump.is_some() || args.gsi_replay.is_some();
+    if recording
+        && (args.replay.is_some() || (args.gsi_dump.is_some() && args.gsi_replay.is_some()))
+    {
+        bail!("录制和回放模式互斥");
+    }
+    if args.watch_dota && (recording || args.replay.is_some()) {
+        bail!("--watch-dota 不能与录制或回放混用");
+    }
+    if (args.replay.is_some() || recording || args.watch_dota)
+        && (args.demo
+            || args.check_gsi
+            || args.install_gsi_cfg
+            || args.print_gsi_cfg
+            || args.vision_test
+            || args.voice_listen
+            || args.voice_mic
+            || args.voice_bench
+            || args.voice_tts_text.is_some()
+            || args.voice_asr_wav.is_some()
+            || args.voice_chat_wav.is_some()
+            || args.voice_kws_test.is_some()
+            || args.with_gsi)
+    {
+        bail!("--watch-dota、--gsi-dump、--gsi-replay、--replay 只能单独运行，不与游戏监听、安装、演示或语音模式混用");
+    }
+    if args.voice_input.is_some() && !args.voice_listen {
+        bail!("--voice-input 需要与 --voice-listen 一起使用");
+    }
+    if args.voice_input.is_some() && args.voice_input == args.output_wav {
+        bail!("回放输入与回答音频不能使用同一路径");
+    }
+    if !args.vision_test
+        && (args.vision_input.is_some()
+            || args.vision_save.is_some()
+            || args.vision_provider.is_some())
+    {
+        bail!("--vision-input / --vision-save / --vision-provider 需要与 --vision-test 一起使用");
+    }
+    if args.vision_input.is_some() && args.vision_save.is_some() {
+        bail!("--vision-input 与 --vision-save 不能同时使用");
+    }
     Ok(args)
 }
 
 fn load_config(path: Option<&Path>) -> Result<AppConfig> {
-    let candidate = path
-        .map(|p| p.to_path_buf())
-        .or_else(|| {
-            ["config.toml", "config.example.toml"]
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.exists())
-        });
+    let candidate = path.map(|p| p.to_path_buf()).or_else(|| {
+        ["config.toml", "config.example.toml"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+    });
     match candidate {
         Some(p) => {
-            let text = std::fs::read_to_string(&p).with_context(|| format!("read config {}", p.display()))?;
-            let cfg: AppConfig = toml::from_str(&text).with_context(|| format!("parse config {}", p.display()))?;
-            println!("[config] loaded {}", p.display());
+            let text = std::fs::read_to_string(&p)
+                .with_context(|| format!("read config {}", p.display()))?;
+            let cfg: AppConfig =
+                toml::from_str(&text).with_context(|| format!("parse config {}", p.display()))?;
+            eprintln!("[config] loaded {}", p.display());
             Ok(cfg)
         }
         None => {
-            println!("[config] no config file found, using defaults (config.example.toml 可复制为模板)");
+            eprintln!(
+                "[config] no config file found, using defaults (config.example.toml 可复制为模板)"
+            );
             Ok(AppConfig::default())
         }
     }
@@ -269,17 +415,37 @@ fn load_meta(explicit: Option<&Path>, configured: &str) -> Result<MetaStore> {
     for c in &candidates {
         if c.exists() {
             let store = MetaStore::load(c)?;
-            println!("[meta] loaded patch {} from {}", store.patch_version(), c.display());
+            println!(
+                "[meta] loaded patch {} from {}",
+                store.patch_version(),
+                c.display()
+            );
+            println!("[meta] 已载入 {} 个职业赛事对线分组", store.lane_count());
+            let (groups, games) = store.rotation_counts();
+            println!("[meta] 本地转线参考已载入 {groups} 个分组，覆盖 {games} 场录像");
+            let (matches, decisive, trade) = store.fight_counts();
+            println!(
+                "[meta] 交战后资源参考已载入 {matches} 场比赛：{decisive} 个击杀差案例、{trade} 个互换案例"
+            );
+            let (heroes, skills, pairs) = store.guides().counts();
+            println!("[meta] 英雄教学覆盖 {heroes} 名英雄、{skills} 项技能、{pairs} 条对线建议");
             let violations = store.check_progression_against_whitelist();
             if !violations.is_empty() {
-                eprintln!("[meta] WARNING 条目引用了白名单外装备:\n  {}", violations.join("\n  "));
+                eprintln!(
+                    "[meta] WARNING 条目引用了白名单外装备:\n  {}",
+                    violations.join("\n  ")
+                );
             }
             return Ok(store);
         }
     }
     bail!(
         "meta_current.json not found (tried: {}). Put it at data/meta_current.json or pass --meta.",
-        candidates.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
+        candidates
+            .iter()
+            .map(|c| c.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -298,7 +464,10 @@ fn make_llm(cfg: &LlmConfig) -> Box<dyn TextLlm> {
             });
             match build {
                 Ok(llm) => {
-                    println!("[llm] provider=http model={} base_url={}", cfg.model, cfg.base_url);
+                    println!(
+                        "[llm] provider=http model={} base_url={}",
+                        cfg.model, cfg.base_url
+                    );
                     Box::new(llm)
                 }
                 Err(e) => {
@@ -313,9 +482,9 @@ fn make_llm(cfg: &LlmConfig) -> Box<dyn TextLlm> {
 
 /// 流式打印一条教练提示：增量 token 到达即输出（控制台），并处理出错收尾。
 /// 返回拼接后的全文（当前仅供日志/完整性校验使用）。
-async fn print_advice_streaming(llm: &dyn TextLlm, prompt: &ChatPrompt) -> String {
+async fn print_advice_streaming(llm: &dyn TextLlm, turn: &coach::Turn) -> String {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
-    let mut fut = Box::pin(llm.complete_chat_stream(prompt, tx));
+    let mut fut = Box::pin(turn.stream(llm, tx));
     let mut full = String::new();
     let mut rx_open = true;
     loop {
@@ -361,45 +530,40 @@ async fn print_advice_streaming(llm: &dyn TextLlm, prompt: &ChatPrompt) -> Strin
     full
 }
 
-/// 处理一帧快照：差分 -> 冷却过滤 -> 对每个事件生成一条教练文本并打印。
-async fn handle_snapshot(
-    sm: &mut StateMachine,
-    snapshot: GameSnapshot,
+fn mode_override(args: &Args, config: &AppConfig) -> Option<String> {
+    [args.game_mode.as_ref(), config.game_mode.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|mode| mode.trim())
+        .find(|mode| !mode.is_empty() && *mode != "auto")
+        .map(str::to_owned)
+}
+
+async fn handle_demo_snapshot(
+    ctx: &mut GameContext,
+    payload: &GsiPayload,
     now: Instant,
     store: &MetaStore,
     llm: &dyn TextLlm,
-    verbose: bool,
 ) -> Result<()> {
-    let hero_meta = snapshot
-        .hero_name
-        .as_deref()
-        .and_then(|n| store.hero(n));
-    let summary = d2buddy_core::summarize(&snapshot, hero_meta);
-    if verbose {
+    let prompts = ctx.process_at(payload, store, now);
+    if let Some(summary) = ctx.summary(store) {
         println!("  [snapshot] {summary}");
     }
-    let mut events: Vec<GameEvent> = sm.ingest(snapshot.clone(), now);
-    // 比赛结束的那一帧只输出一条赛后复盘，不再逐条播报帧间累计的升级/击杀等事件。
-    if events.iter().any(|e| matches!(e, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME)) {
-        events.retain(|e| matches!(e, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME));
-    }
-    for event in &events {
-        let is_postgame = matches!(event, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME);
-        let prompt = if is_postgame {
-            build_postgame_chat_prompt(&snapshot, hero_meta, &store, &[])
-        } else {
-            build_live_chat_prompt(&snapshot, hero_meta, &store, &[])
-        };
-        let core_note = match event {
-            GameEvent::ItemAcquired { item } if d2buddy_core::is_core_item(hero_meta, item) => " ★核心装备成型",
-            _ => "",
-        };
-        print!("[event] {event:?}{core_note}\n        局势: {summary}\n        教练: ");
+    for turn in prompts {
+        print!("        教练: ");
         let _ = std::io::stdout().flush();
-        print_advice_streaming(llm, &prompt).await;
+        print_advice_streaming(llm, &turn).await;
         println!();
     }
     Ok(())
+}
+
+async fn alert_timeout(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(feature = "voice-local")]
@@ -423,10 +587,10 @@ fn make_local_pipeline(
         .clone()
         .unwrap_or_else(|| PathBuf::from("models"));
     let models = d2buddy_voice::local::LocalModels::from_dir(&dir)?;
-    let sid = args.tts_sid.unwrap_or(d2buddy_voice::local::DEFAULT_TTS_SID);
-    // 要播放（--play 或麦克风回话）且没有显式指定后端时，自动选低延迟 Melo，
-    // 避免 Kokoro 边合边播断流；存文件模式自动选最清晰的 Kokoro。用户无需设置。
-    let prefer_low_latency = backend_override.is_none() && (args.play || args.voice_mic);
+    let sid = args
+        .tts_sid
+        .unwrap_or(d2buddy_voice::local::DEFAULT_TTS_SID);
+    let prefer_low_latency = args.voice_listen || args.play || args.voice_mic;
     let pipeline = d2buddy_voice::local::LocalPipeline::new(
         models,
         config.voice.vad_threshold,
@@ -446,50 +610,6 @@ fn make_local_pipeline(
     Ok(pipeline)
 }
 
-/// 解析 VLM 设置：视觉专用配置优先，缺省继承 [llm] 的 base_url/model/api_key_env。
-/// 返回 (base_url, model, api_key)；Key 环境变量缺失时报错（由调用方降级本地 CV）。
-#[cfg(feature = "voice-local")]
-fn resolve_vlm_settings(config: &AppConfig) -> std::result::Result<(String, String, Option<String>), String> {
-    let base = config
-        .vision
-        .vlm_base_url
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| config.llm.base_url.clone());
-    let model = config
-        .vision
-        .vlm_model
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| config.llm.model.clone());
-    // DeepSeek 官方接口：只有 deepseek-flash 支持图片输入（deepseek-v4-pro 不支持），
-    // 若继承到的是 deepseek-chat / v4-pro 等文本名，自动切换到 deepseek-flash。
-    let model = if base.contains("api.deepseek.com")
-        && model != "deepseek-flash"
-        && model != "deepseek-v4-flash-vision-exp"
-    {
-        "deepseek-flash".to_string()
-    } else {
-        model
-    };
-    let key_env = config
-        .vision
-        .vlm_api_key_env
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| config.llm.api_key_env.clone().filter(|s| !s.trim().is_empty()));
-    let key = match key_env {
-        Some(name) => Some(
-            std::env::var(&name)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| format!("环境变量 {name} 未设置（VLM 需要支持图片模型的 API Key）"))?,
-        ),
-        None => None,
-    };
-    Ok((base, model, key))
-}
-
 /// 解析唤醒词：命令行 --wake-word > 配置 voice.wake_word > 默认「小布丁」。
 /// 纯英文唤醒词会自动选英文 Gigaspeech KWS 模型（见 WakeWordDetector::new）。
 #[cfg(feature = "voice-local")]
@@ -503,349 +623,6 @@ fn resolve_wake_word(config: &AppConfig, override_word: Option<&str>) -> String 
     } else {
         w.to_string()
     }
-}
-
-/// 构建玩家提问的语音回答 prompt（可选带入当前局势摘要）。
-#[cfg(feature = "voice-local")]
-fn build_question_prompt(
-    transcript: &str,
-    context_summary: Option<&str>,
-    store: &MetaStore,
-) -> ChatPrompt {
-    ChatPrompt {
-        system: format!(
-            "你是 Dota 2 语音教练。用简短口语化的一到两句话回答玩家的问题：第一句先给结论（不超过12个字），再展开。\
-             推荐装备只能从当前版本白名单中选择: {}",
-            store.data().valid_items.join(", ")
-        ),
-        user: format!(
-            "玩家语音提问: {transcript}\n当前局势: {}",
-            context_summary
-                .unwrap_or("本地测试没有真实对局数据，请基于问题本身作答。")
-        ),
-    }
-}
-
-/// 打断信号槽：listen 循环把当前播放器的状态句柄放进来，
-/// 检测到用户开口时直接 interrupt 状态（清队列+换代），并置位 flag 让编排停下后续合成。
-#[cfg(feature = "voice-local")]
-type InterruptSlot = std::sync::Arc<
-    std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<d2buddy_voice::local::PlaybackState>>>>,
->;
-
-/// Kokoro 流式播放专用编排：Kokoro 单实例合成 RTF≈1.0，逐句顺序合成边播必断流；
-/// 这里先收齐 LLM 流式回答，双 worker 并行合成全部小句（有效 RTF≈0.5），
-/// 再连续送播——清晰度取 Kokoro，播放连续平滑，代价是首音在并行合成完成后。
-#[cfg(feature = "voice-local")]
-#[allow(dead_code)] // 并行合成实测无加速，保留实现备查（见 synthesize_clauses_parallel）
-async fn voice_respond_kokoro_parallel(
-    pipeline: &d2buddy_voice::local::LocalPipeline,
-    prompt: &ChatPrompt,
-    llm: &dyn TextLlm,
-    sink: d2buddy_voice::local::PlaybackSink,
-    output_wav: Option<&Path>,
-    started: Instant,
-) -> Result<()> {
-    let mut player = d2buddy_voice::local::StreamingPlayer::new(
-        pipeline.tts_sample_rate() as u32,
-        sink,
-    )?;
-    player.set_prebuffer_seconds(2.0);
-
-    // 1) 收齐 LLM 回答（边收边打印），此阶段不同步做合成。
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
-    let mut fut = Box::pin(llm.complete_chat_stream(prompt, tx));
-    let mut stream_result: Option<Result<String>> = None;
-    let mut rx_open = true;
-    let mut full_text = String::new();
-    let mut first_token_at: Option<Instant> = None;
-    print!("        教练: ");
-    let _ = std::io::stdout().flush();
-    loop {
-        tokio::select! {
-            biased;
-            maybe = rx.recv(), if rx_open => {
-                match maybe {
-                    Some(tok) => {
-                        if first_token_at.is_none() {
-                            first_token_at = Some(Instant::now());
-                        }
-                        print!("{tok}");
-                        let _ = std::io::stdout().flush();
-                        full_text.push_str(&tok);
-                    }
-                    None => { rx_open = false; }
-                }
-            }
-            res = &mut fut, if stream_result.is_none() => {
-                stream_result = Some(res);
-            }
-        }
-        if stream_result.is_some() && !rx_open {
-            break;
-        }
-    }
-    println!();
-    let llm_done_at = Instant::now();
-    if let Some(Err(e)) = &stream_result {
-        if full_text.is_empty() {
-            println!("[voice] LLM 不可用: {e:#}（无文本可合成）");
-            return Ok(());
-        }
-        println!("[voice] LLM 流式中断: {e:#}（使用已生成部分继续合成）");
-    }
-
-    // 2) 切小句 + 双 worker 并行合成。
-    let mut clauses: Vec<String> = Vec::new();
-    let mut buf = full_text.clone();
-    while let Some(c) = d2buddy_voice::local::take_sentence(&mut buf) {
-        let c = c.trim().to_string();
-        if c.chars().count() >= 2 {
-            clauses.push(c);
-        }
-    }
-    if buf.trim().chars().count() >= 2 {
-        clauses.push(buf.trim().to_string());
-    }
-    if clauses.is_empty() {
-        println!("[voice] 没有可合成的文本，跳过 TTS");
-        return Ok(());
-    }
-    let synth_started = Instant::now();
-    let results = pipeline.synthesize_clauses_parallel(&clauses, pipeline.tts_speed())?;
-    let synth_elapsed = synth_started.elapsed();
-    println!(
-        "[tts] 并行合成完成: {} 小句 {:?}（双 worker）",
-        results.len(),
-        synth_elapsed
-    );
-
-    // 3) 按序送播（队列里已攒满，播放连续）并拼总音频存盘。
-    let mut all_samples: Vec<f32> = Vec::new();
-    let mut rate: i32 = 0;
-    for (i, (samples, r)) in results.iter().enumerate() {
-        rate = *r;
-        if i > 0 {
-            let gap = vec![0.0f32; *r as usize * 150 / 1000];
-            all_samples.extend_from_slice(&gap);
-            player.send(&gap, *r as u32)?;
-        }
-        all_samples.extend_from_slice(samples);
-        player.send(samples, *r as u32)?;
-    }
-    if let Some(out) = output_wav {
-        d2buddy_voice::local::LocalPipeline::save_wav(&all_samples, rate, out)?;
-        println!("[voice] 回答音频已保存: {}", out.display());
-    }
-    let audio_dur = all_samples.len() as f64 / rate as f64;
-    println!(
-        "[voice] timings: 首token {:?}, LLM完成 {:?}, 并行合成 {:?}, 合成音频 {:.2}s / {} 句",
-        first_token_at.map(|t| t.duration_since(started)),
-        llm_done_at.duration_since(started),
-        synth_elapsed,
-        audio_dur,
-        clauses.len()
-    );
-    let state = player.state_handle();
-    let dev_rate = player.device_rate();
-    player.finish();
-    let st = state.lock().unwrap();
-    println!(
-        "[stream] sink={sink:?} 首音延迟(自回答开始) {:?}, 已播 {:.2}s, 断流停顿 {:.2}s",
-        st.first_output_at().map(|t| t.duration_since(started)),
-        st.played_samples() as f64 / dev_rate.max(1) as f64,
-        st.underrun_samples() as f64 / dev_rate.max(1) as f64
-    );
-    Ok(())
-}
-
-/// 一次「转写文本 -> 流式 LLM 回答 -> 按句 TTS -> 保存/播放」的编排（本地 POC）。
-/// 逐句合成：LLM token 流里每凑满一句就立刻合成该句并入总音频，
-/// 用各阶段时间戳量化 ASR/LLM/TTS 延迟（后续接实时流水线时的基线数据）。
-#[cfg(feature = "voice-local")]
-async fn voice_respond(
-    pipeline: &d2buddy_voice::local::LocalPipeline,
-    prompt: ChatPrompt,
-    llm: &dyn TextLlm,
-    play: bool,
-    sink: d2buddy_voice::local::PlaybackSink,
-    output_wav: Option<&Path>,
-    interrupt: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, InterruptSlot)>,
-) -> Result<()> {
-    let started = Instant::now();
-
-    let streaming = play || sink == d2buddy_voice::local::PlaybackSink::Null;
-    // 注：Kokoro 双 worker 并行合成已实测无加速（内存带宽瓶颈），不再走并行路径，
-    // Kokoro 流式走下方逐句合成 + 播放预缓冲；voice_respond_kokoro_parallel 保留备查。
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
-    let mut fut = Box::pin(llm.complete_chat_stream(&prompt, tx));
-    let mut stream_result: Option<Result<String>> = None;
-    let mut rx_open = true;
-    let mut full_text = String::new();
-    let mut buffer = String::new();
-    let mut all_samples: Vec<f32> = Vec::new();
-    let mut tts_rate: Option<i32> = None;
-    let mut tts_sentences = 0usize;
-    let mut first_token_at: Option<Instant> = None;
-    let mut interrupted = false;
-
-    // 流式播放：合成线程与播放线程并行——小句一合成完就入播放队列，
-    // 不等整段答完（首音延迟 ≈ 第一小句合成耗时）。sink=Null 时假播放测时序。
-    // 注：Kokoro 已在上面走并行合成专用路径，这里处理 Piper/Melo 的逐句合成。
-    let mut player: Option<d2buddy_voice::local::StreamingPlayer> = if streaming {
-        let p = d2buddy_voice::local::StreamingPlayer::new(
-            pipeline.tts_sample_rate() as u32,
-            sink,
-        )?;
-        // Kokoro 合成≈播放速度，显式选它流式时加 2 秒预缓冲吸收抖动。
-        if pipeline.tts_backend() == "kokoro" {
-            p.set_prebuffer_seconds(2.0);
-        }
-        if let Some((_, slot)) = &interrupt {
-            *slot.lock().unwrap() = Some(p.state_handle());
-        }
-        Some(p)
-    } else {
-        None
-    };
-
-    print!("        教练: ");
-    let _ = std::io::stdout().flush();
-    loop {
-        if let Some((flag, _)) = &interrupt {
-            if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                interrupted = true;
-                break;
-            }
-        }
-        tokio::select! {
-            biased;
-            maybe = rx.recv(), if rx_open => {
-                match maybe {
-                    Some(tok) => {
-                        if first_token_at.is_none() {
-                            first_token_at = Some(Instant::now());
-                        }
-                        print!("{tok}");
-                        let _ = std::io::stdout().flush();
-                        full_text.push_str(&tok);
-                        buffer.push_str(&tok);
-                        while let Some(sentence) = d2buddy_voice::local::take_sentence(&mut buffer) {
-                            let sentence = sentence.trim().to_string();
-                            if sentence.chars().count() >= 2 {
-                                if let Some((flag, _)) = &interrupt {
-                                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                                        interrupted = true;
-                                        break;
-                                    }
-                                }
-                                let (samples, rate) = pipeline.synthesize(&sentence)?;
-                                // 小句之间留 150ms 停顿：逐句合成直接拼接会连珠炮一样赶。
-                                if !all_samples.is_empty() {
-                                    let gap = vec![0.0f32; rate as usize * 150 / 1000];
-                                    all_samples.extend_from_slice(&gap);
-                                    if let Some(p) = &player {
-                                        p.send(&gap, rate as u32)?;
-                                    }
-                                }
-                                tts_rate = Some(rate);
-                                println!(
-                                    "\n[tts] 第{}句合成完成: {sentence:?} ({:.2}s 音频, 累计 {:?})",
-                                    tts_sentences + 1,
-                                    samples.len() as f64 / rate as f64,
-                                    started.elapsed()
-                                );
-                                all_samples.extend_from_slice(&samples);
-                                if let Some(p) = &player {
-                                    p.send(&samples, rate as u32)?;
-                                }
-                                tts_sentences += 1;
-                            }
-                        }
-                    }
-                    None => { rx_open = false; }
-                }
-            }
-            res = &mut fut, if stream_result.is_none() => {
-                stream_result = Some(res);
-            }
-        }
-        if stream_result.is_some() && !rx_open {
-            break;
-        }
-    }
-    println!();
-
-    if interrupted {
-        println!("[barge-in] 当前回答已被打断，停止后续合成");
-        if let Some(mut p) = player.take() {
-            p.finish();
-        }
-        return Ok(());
-    }
-
-    match &stream_result {
-        Some(Ok(_)) => {}
-        Some(Err(e)) => {
-            if full_text.is_empty() {
-                println!("[voice] LLM 不可用: {e:#}（无文本可合成）");
-                return Ok(());
-            }
-            println!("[voice] LLM 流式中断: {e:#}（使用已生成部分继续合成）");
-        }
-        None => {}
-    }
-
-    // 收尾：缓冲里不足一句的尾巴也合成掉。
-    let tail = buffer.trim().to_string();
-    if tail.chars().count() >= 2 {
-        let (samples, rate) = pipeline.synthesize(&tail)?;
-        if !all_samples.is_empty() {
-            let gap = vec![0.0f32; rate as usize * 150 / 1000];
-            all_samples.extend_from_slice(&gap);
-            if let Some(p) = &player {
-                p.send(&gap, rate as u32)?;
-            }
-        }
-        tts_rate = Some(rate);
-        all_samples.extend_from_slice(&samples);
-        if let Some(p) = &player {
-            p.send(&samples, rate as u32)?;
-        }
-        tts_sentences += 1;
-    }
-
-    let Some(rate) = tts_rate else {
-        println!("[voice] 没有可合成的文本，跳过 TTS");
-        return Ok(());
-    };
-    if let Some(out) = output_wav {
-        d2buddy_voice::local::LocalPipeline::save_wav(&all_samples, rate, out)?;
-        println!("[voice] 回答音频已保存: {}", out.display());
-    }
-    let audio_dur = all_samples.len() as f64 / rate as f64;
-    println!(
-        "[voice] timings: 首token {:?}, 全部合成完成 {:?}, 合成音频 {:.2}s / {} 句",
-        first_token_at.map(|t| t.duration_since(started)),
-        started.elapsed(),
-        audio_dur,
-        tts_sentences
-    );
-    if let Some(mut p) = player.take() {
-        // 流式播放与合成并行：这里只需等播放队列排空，不等合成（已完成）。
-        let state = p.state_handle();
-        let dev_rate = p.device_rate();
-        p.finish();
-        let st = state.lock().unwrap();
-        println!(
-            "[stream] sink={sink:?} 首音延迟(自回答开始) {:?}, 已播 {:.2}s, 断流停顿 {:.2}s",
-            st.first_output_at().map(|t| t.duration_since(started)),
-            st.played_samples() as f64 / dev_rate.max(1) as f64,
-            st.underrun_samples() as f64 / dev_rate.max(1) as f64
-        );
-    }
-    Ok(())
 }
 
 /// 语速标定 bench：对教练常用句在多个语速下合成，再用 ASR 回转测字错误率，
@@ -902,12 +679,10 @@ async fn run_voice_bench(args: &Args, config: &AppConfig) -> Result<()> {
             let mut chars_total = 0usize;
             for text in TEXTS {
                 let t0 = Instant::now();
-                let (samples, rate) =
-                    pipeline.synthesize_with_speed(text, *speed)?;
+                let (samples, rate) = pipeline.synthesize_with_speed(text, *speed)?;
                 let synth = t0.elapsed();
                 let dur = samples.len() as f64 / rate as f64;
-                let pcm16 =
-                    d2buddy_voice::local::resample_mono(&samples, rate as u32, 16000);
+                let pcm16 = d2buddy_voice::local::resample_mono(&samples, rate as u32, 16000);
                 let tr = pipeline.transcribe_samples(&pcm16)?;
                 let e = cer(text, &tr.text);
                 cer_sum += e;
@@ -932,188 +707,17 @@ async fn run_voice_bench(args: &Args, config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-/// 对局上下文：持有核心状态机与最新快照，把 GSI 帧转成主动提醒 prompt。
-/// 事件经 TriggerFilter 冷却后至多每 25 秒一条（全局间隔），不会刷屏。
-#[cfg(feature = "voice-local")]
-struct GameContext {
-    sm: StateMachine,
-    advisor: PeriodicAdvisor,
-    latest: Option<GameSnapshot>,
-    /// 用户显式指定的模式口径（CLI --game-mode 或配置 game_mode，非 auto 时优先）。
-    mode_override: Option<String>,
-    /// 最近一次非空草稿的双方阵容（draft 结束后 GSI 不再推送，靠它保持敌方信息）。
-    last_sides: Option<(Vec<String>, Vec<String>, Vec<String>)>,
-}
-
-#[cfg(feature = "voice-local")]
-fn describe_game_event(event: &GameEvent, snap: &GameSnapshot) -> String {
-    let hero = snap.hero_name.as_deref().unwrap_or("玩家英雄");
-    match event {
-        GameEvent::DraftChanged => "选人阶段敌我选人发生变化".into(),
-        GameEvent::HeroLevelUp { to, .. } => {
-            if *to == 6 {
-                format!("{hero}升到6级强势期")
-            } else {
-                format!("{hero}升级到{to}级")
-            }
-        }
-        GameEvent::ItemAcquired { item } => format!("{hero}获得装备{item}"),
-        GameEvent::Kill { .. } => format!("{hero}完成击杀"),
-        GameEvent::HeroDied => format!("{hero}阵亡"),
-        GameEvent::HeroRespawned => format!("{hero}复活"),
-        GameEvent::GameStateChanged { to, .. } => format!("游戏阶段切换到{to}"),
-    }
-}
-
-#[cfg(feature = "voice-local")]
-impl GameContext {
-    fn new(mode_override: Option<String>) -> Self {
-        Self {
-            sm: StateMachine::new(TriggerConfig::default()),
-            advisor: PeriodicAdvisor::new(),
-            latest: None,
-            mode_override,
-            last_sides: None,
-        }
-    }
-
-    /// 生效模式：显式覆盖 > GSI 推送值 > 默认排位。
-    fn effective_mode(&self) -> String {
-        if let Some(m) = &self.mode_override {
-            return m.clone();
-        }
-        if let Some(m) = self.latest.as_ref().and_then(|s| s.game_mode.clone()) {
-            return m;
-        }
-        "ranked".to_string()
-    }
-
-    /// 当前是否处于 BP/选人阶段（有草稿阵容或游戏状态为选择阶段）。
-    fn is_draft_phase(&self) -> bool {
-        self.latest
-            .as_ref()
-            .map(|s| {
-                s.game_state.as_deref() == Some(STATE_HERO_SELECTION)
-                    || !s.all_draft_picks().is_empty()
-            })
-            .unwrap_or(false)
-    }
-
-    /// 判定己方/敌方阵容：优先 player.team，其次自身英雄在草稿中的归属，
-    /// 都未知时默认 team2 为己方（prompt 中前端阵容标注会保留队伍名供模型参考）。
-    fn sides(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let Some(snap) = &self.latest else {
-            return (Vec::new(), Vec::new(), Vec::new());
-        };
-        let own_radiant: Option<bool> = match snap.player_team.as_deref() {
-            Some("radiant") => Some(true),
-            Some("dire") => Some(false),
-            _ => match &snap.hero_name {
-                Some(h) if snap.draft_team2_picks.contains(h) => Some(true),
-                Some(h) if snap.draft_team3_picks.contains(h) => Some(false),
-                _ => None,
-            },
-        };
-        let current = if own_radiant == Some(false) {
-            (
-                snap.draft_team3_picks.clone(),
-                snap.draft_team2_picks.clone(),
-                snap.draft_bans.clone(),
-            )
-        } else {
-            (
-                snap.draft_team2_picks.clone(),
-                snap.draft_team3_picks.clone(),
-                snap.draft_bans.clone(),
-            )
-        };
-        // 本帧草稿已空（对局中后段）时回退到最近一次非空草稿的阵容。
-        if current.0.is_empty() && current.1.is_empty() && current.2.is_empty() {
-            if let Some(last) = &self.last_sides {
-                return last.clone();
-            }
-        }
-        current
-    }
-
-    fn bp_prompt(&self, store: &MetaStore, question: Option<&str>) -> ChatPrompt {
-        let (ally, enemy, banned) = self.sides();
-        let snap = self.latest.as_ref().expect("bp prompt requires latest snapshot");
-        build_bp_chat_prompt(snap, store, &ally, &enemy, &banned, &self.effective_mode(), question)
-    }
-
-    fn player_team(&self) -> Option<String> {
-        self.latest.as_ref().and_then(|s| s.player_team.clone())
-    }
-
-    fn summary(&self, store: &MetaStore) -> Option<String> {
-        self.latest.as_ref().map(|s| {
-            let hero = s.hero_name.as_deref().and_then(|n| store.hero(n));
-            d2buddy_core::summarize(s, hero)
-        })
-    }
-
-    /// 处理一帧 GSI：更新快照并差分；有高价值事件时返回主动提醒 prompt。
-    fn process(&mut self, payload: &GsiPayload, store: &MetaStore) -> Option<ChatPrompt> {
-        let snap = GameSnapshot::from(payload);
-        let hero_meta = snap.hero_name.as_deref().and_then(|n| store.hero(n));
-        let events = self.sm.ingest(snap.clone(), Instant::now());
-        self.latest = Some(snap.clone());
-        if !snap.all_draft_picks().is_empty() || !snap.draft_bans.is_empty() {
-            self.last_sides = Some(self.sides());
-        }
-        let Some(event) = events.into_iter().next() else {
-            // 无事件帧：周期检查目标窗口与经济节奏，决定是否主动给时机建议。
-            let bench_gpm = hero_meta
-                .and_then(|h| h.stats.as_ref())
-                .and_then(|s| s.benchmarks.gold_per_min);
-            if let Some(desc) = self.advisor.check(&snap, bench_gpm) {
-                println!(
-                    "[gsi->voice] 时机提醒: {desc} | {}",
-                    d2buddy_core::summarize(&snap, hero_meta)
-                );
-                let (_ally, enemy, _banned) = self.sides();
-                let mut prompt = build_live_chat_prompt(&snap, hero_meta, store, &enemy);
-                prompt.user.push_str(&format!(
-                    "\n时机提醒: {desc}。请用一句话告诉玩家现在该干什么（打钱/游走/打目标），结合其英雄、装备与当前局势。"
-                ));
-                return Some(prompt);
-            }
-            return None;
-        };
-        println!(
-            "[gsi->voice] 事件: {event:?} | {}",
-            d2buddy_core::summarize(&snap, hero_meta)
-        );
-        let (_ally, enemy, _banned) = self.sides();
-        if matches!(&event, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME) {
-            return Some(build_postgame_chat_prompt(&snap, hero_meta, store, &enemy));
-        }
-        if snap.game_state.as_deref() == Some(STATE_HERO_SELECTION)
-            || !snap.all_draft_picks().is_empty()
-        {
-            return Some(self.bp_prompt(store, None));
-        }
-        let mut prompt = build_live_chat_prompt(&snap, hero_meta, store, &enemy);
-        let desc = describe_game_event(&event, &snap);
-        prompt.user.push_str(&format!(
-            "\n教练主动提醒事件: {desc}。请用一句简短口语化的话提醒玩家，不要复述事件名。"
-        ));
-        Some(prompt)
-    }
-}
-
 /// 连续聆听主循环：麦克风块在阻塞线程里过 Silero VAD，主循环在
 /// 「聆听」与「回答中」两态间 select 并发（含可选 GSI 事件流）：
 /// - 聆听态：完整语句段转写后成为问题（带当前局势摘要），或 GSI 高价值
 ///   事件触发主动提醒（GameContext 生成 prompt），任一启动回答；
 /// - 回答中：继续聆听与接收 GSI，检测到开口（SpeechStarted）立即打断当前
-///   播报（PlaybackState.interrupt 清队列 + flag 让编排停止后续合成），
+///   播报（清空队列并取消回答），
 ///   打断期间说完的整句存为下一问；期间的 GSI 提醒排队在回答后播出。
-/// 注意：需戴耳机——扬声器外放会被麦克风录回并自触发打断（无 AEC 前提）。
+/// 麦克风与扬声器同时使用时启用 AEC，仍建议戴耳机。
 #[cfg(feature = "voice-local")]
 async fn run_voice_listen(
-    pipeline: &d2buddy_voice::local::LocalPipeline,
+    pipeline: &std::sync::Arc<d2buddy_voice::local::LocalPipeline>,
     llm: &dyn TextLlm,
     store: &MetaStore,
     config: &AppConfig,
@@ -1121,10 +725,10 @@ async fn run_voice_listen(
     wake_word: String,
     mode_override: Option<String>,
     mut gsi_rx: Option<tokio::sync::mpsc::Receiver<GsiPayload>>,
+    args: &Args,
 ) -> Result<()> {
     use d2buddy_voice::local::VadEvent;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     // 聆听分句阈值封顶 0.5：配置里的 0.65 对弱声/远场偏高，易漏检与切头。
@@ -1132,26 +736,51 @@ async fn run_voice_listen(
     println!(
         "[listen] 开始连续聆听（VAD 阈值 {listen_threshold}）：直接说话提问，回答播放中开口可打断。建议戴耳机；外放时 AEC 会大幅抑制自触发但仍可能误触发，Ctrl+C 退出。"
     );
-    let mut mic = d2buddy_voice::local::spawn_mic_stream()?;
+    let mut mic = if let Some(path) = &args.voice_input {
+        println!("[listen] 回放 {}，未打开麦克风", path.display());
+        d2buddy_voice::local::spawn_wav_stream(path)?
+    } else {
+        d2buddy_voice::local::spawn_mic_stream()?
+    };
     let mic_rx = mic.take_receiver();
-    let segmenter = pipeline.create_vad_segmenter(listen_threshold)?;
-    let interrupt_flag = Arc::new(AtomicBool::new(false));
+    let segmenter =
+        pipeline.listen_segmenter(listen_threshold, config.voice.endpoint_silence_ms)?;
+    println!(
+        "[listen] 断句静音阈值 {}ms",
+        config.voice.endpoint_silence_ms
+    );
+    #[cfg(feature = "voice-vision")]
+    if config.vision.enabled
+        && (config.vision.capture_on_question || config.vision.capture_on_alert)
+    {
+        tokio::spawn(vision::warm_icons());
+    }
     let player_slot: InterruptSlot = Arc::new(std::sync::Mutex::new(None));
     // 回声消除（Sonora AEC3）：远端参考 = 播放回调实际播出的样本（回采缓冲）。
     // 创建失败时降级为直通（仍建议戴耳机）。
-    let mut aec = match d2buddy_voice::local::EchoCanceller::new() {
-        Ok(a) => {
-            println!("[listen] AEC 已启用（Sonora AEC3，参考信号=播放回采，含初始延迟估计）");
-            Some(a)
-        }
-        Err(e) => {
-            eprintln!("[listen] AEC 初始化失败，降级直通: {e:#}");
-            None
+    let mut aec = if sink == d2buddy_voice::local::PlaybackSink::Null || args.voice_input.is_some()
+    {
+        // 预录文件不含本次播放的回声，静音播放器也不发声。虚假的参考会消掉插话开头。
+        println!("[listen] 文件回放或静音测试，跳过声学回声消除");
+        None
+    } else {
+        match d2buddy_voice::local::EchoCanceller::new() {
+            Ok(a) => {
+                println!("[listen] AEC 已启用（Sonora AEC3，参考信号=播放回采，含初始延迟估计）");
+                Some(a)
+            }
+            Err(e) => {
+                eprintln!("[listen] AEC 初始化失败，降级直通: {e:#}");
+                None
+            }
         }
     };
     // 唤醒词模式（trigger_mode=wake_word）：检测器在主线创建，失败则降级为任意说话触发，
     // 保证主循环的窗口门控与泵送线程的检测能力一致。
-    let wake_mode = matches!(config.voice.trigger_mode, d2buddy_voice::TriggerMode::WakeWord);
+    let wake_mode = matches!(
+        config.voice.trigger_mode,
+        d2buddy_voice::TriggerMode::WakeWord
+    );
     let wake_word_str = wake_word;
     let mut wake_detector = if wake_mode {
         match pipeline.create_wake_word_detector(&wake_word_str) {
@@ -1193,10 +822,9 @@ async fn run_voice_listen(
                             if drained.is_empty() {
                                 Vec::new()
                             } else {
-                                let rs = ref_resampler
-                                    .get_or_insert_with(|| {
-                                        d2buddy_voice::local::ChunkResampler::new(dev_rate, 16000)
-                                    });
+                                let rs = ref_resampler.get_or_insert_with(|| {
+                                    d2buddy_voice::local::ChunkResampler::new(dev_rate, 16000)
+                                });
                                 rs.process(&drained)
                             }
                         }
@@ -1228,218 +856,187 @@ async fn run_voice_listen(
     let mut respond_fut: Option<
         Pin<Box<dyn core::future::Future<Output = Result<()>> + Send + '_>>,
     > = None;
-    let mut pending_text: Option<String> = None;
-    let mut pending_alert: Option<ChatPrompt> = None;
+    let mut pending_question: Option<Question> = None;
+    let mut active_question: Option<Question> = None;
+    let mut live_decision = false;
+    let mut prefix: Option<String> = None;
+    let mut alerts = coach::AlertQueue::default();
+    let spoken = Arc::new(std::sync::Mutex::new(String::new()));
+    let mut topic = None;
+    let followup_window = std::time::Duration::from_secs(followup_secs);
+    let mut speaking = false;
+    let mut input_open = true;
     let mut wake_until: Option<Instant> = None;
-    let mut game_ctx = GameContext::new(mode_override);
+    let mut game_ctx = GameContext::live(
+        mode_override,
+        config.practice_path.as_deref(),
+        config.coach_mode,
+    );
+    game_ctx.enable_dashboard(config.auto_dashboard);
     if gsi_rx.is_some() {
         println!("[gsi->voice] 已接入对局事件：关键节点将主动语音提醒，提问会带当前局势");
     }
 
-    'listen: loop {
-        if respond_fut.is_none() {
-            // 决定下一次播报内容：待播提醒 > 待答问题 > 等待新事件（三路并发）。
-            let prompt: ChatPrompt = loop {
-                if wake_active {
-                    if let Some(until) = wake_until {
-                        if Instant::now() >= until {
-                            wake_until = None;
-                            println!(
-                                "[listen] 对话窗口结束，休眠（说「{wake_word_str}」唤醒）"
-                            );
-                        }
+    loop {
+        if wake_until.is_some_and(|until| Instant::now() >= until) && respond_fut.is_none() {
+            wake_until = None;
+            println!("[listen] 对话窗口结束，休眠（说「{wake_word_str}」唤醒）");
+        }
+        if respond_fut.is_none() && !speaking {
+            // 玩家提问优先，正在说话时也不抢播提醒。
+            let prompt = if let Some(q) = pending_question.take() {
+                if args.verbose_snapshots {
+                    if let Some(s) = game_ctx.summary(store) {
+                        println!("[gsi->voice] 提问时局势: {s}");
                     }
                 }
-                if let Some(p) = pending_alert.take() {
-                    break p;
-                }
-                if let Some(t) = pending_text.take() {
-                    break if game_ctx.is_draft_phase() {
-                        game_ctx.bp_prompt(store, Some(&t))
-                    } else {
-                        // 玩家提问时主动截图取小地图信息（仅本地分析转文本，失败自动降级）。
-                        let base_summary = game_ctx.summary(store);
-                        let vision_text = if config.vision.provider == "vlm" {
-                            match resolve_vlm_settings(config) {
-                                Ok((base, model, key)) => {
-                                    d2buddy_vision::capture_and_analyze_vlm(
-                                        &config.vision,
-                                        game_ctx.player_team().as_deref(),
-                                        Path::new("models/item-icons"),
-                                        &base,
-                                        &model,
-                                        key.as_deref(),
-                                    )
-                                    .await
-                                }
-                                Err(e) => {
-                                    eprintln!("[vision] VLM 配置不可用，降级本地 CV: {e}");
-                                    d2buddy_vision::capture_and_analyze(
-                                        &config.vision,
-                                        game_ctx.player_team().as_deref(),
-                                        Path::new("models/item-icons"),
-                                    )
-                                }
-                            }
-                        } else {
-                            d2buddy_vision::capture_and_analyze(
-                                &config.vision,
-                                game_ctx.player_team().as_deref(),
-                                Path::new("models/item-icons"),
-                            )
-                        };
-                        if let Some(v) = &vision_text {
-                            println!("[vision] 截图感知: {v}");
-                        }
-                        let merged = match (base_summary, vision_text) {
-                            (Some(s), Some(v)) => Some(format!("{s}\n截图感知: {v}")),
-                            (None, Some(v)) => Some(format!("截图感知: {v}")),
-                            (s, None) => s,
-                        };
-                        build_question_prompt(&t, merged.as_deref(), store)
-                    };
-                }
-                tokio::select! {
-                    biased;
-                    ev = ev_rx.recv() => match ev {
-                        None => {
-                            println!("[listen] 麦克风流结束，退出");
-                            break 'listen;
-                        }
-                        Some(VadEvent::SpeechStarted) => {
-                            println!("[listen] 听到说话...");
-                        }
-                        Some(VadEvent::KeywordSpotted(kw)) => {
-                            wake_until = Some(
-                                Instant::now()
-                                    + std::time::Duration::from_secs(followup_secs),
-                            );
-                            println!(
-                                "[listen] 唤醒词「{kw}」命中，进入 {followup_secs}s 对话窗口"
-                            );
-                        }
-                        Some(VadEvent::Segment(samples)) => {
-                            if samples.len() >= 4000 && !(wake_active && wake_until.is_none()) {
-                                let text = pipeline.transcribe_segment(&samples)?;
-                                let pure_wake = wake_active
-                                    && text
-                                        .trim()
-                                        .trim_matches(|c: char| !c.is_alphanumeric())
-                                        == wake_word_str;
-                                if pure_wake {
-                                    wake_until = Some(
-                                        Instant::now()
-                                            + std::time::Duration::from_secs(followup_secs),
-                                    );
-                                    println!("[listen] 唤醒词听到，进入 {followup_secs}s 对话窗口");
-                                } else if !text.trim().is_empty() {
-                                    println!("[listen] 你: {text}");
-                                    pending_text = Some(text);
-                                }
-                            }
-                        }
-                    },
-                    gsi = async { gsi_rx.as_mut().expect("guarded by if").recv().await }, if gsi_rx.is_some() => {
-                        match gsi {
-                            Some(payload) => {
-                                if let Some(p) = game_ctx.process(&payload, store) {
-                                    pending_alert = Some(p);
-                                }
-                            }
-                            None => {
-                                println!("[gsi] 数据流结束，不再接收对局事件");
-                                gsi_rx = None;
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
-                        println!("[listen] 聆听中...");
-                    }
-                }
+                let p = game_ctx.question(&q.text, store);
+                active_question = Some(q);
+                Some(p)
+            } else {
+                alerts.start(&game_ctx, Instant::now())
             };
-            interrupt_flag.store(false, Ordering::SeqCst);
-            *player_slot.lock().unwrap() = None;
-            if wake_active {
-                // 有活动则刷新对话窗口。
-                wake_until =
-                    Some(Instant::now() + std::time::Duration::from_secs(followup_secs));
+            if let Some(mut turn) = prompt {
+                live_decision = turn.live_decision;
+                turn.allow_clarification();
+                topic = turn.topic.take();
+                spoken.lock().unwrap().clear();
+                let timing = active_question.as_ref().map(|q| q.timing);
+                let team = game_ctx.player_team();
+                let output = Output {
+                    play: true,
+                    sink,
+                    wav: args
+                        .output_wav
+                        .as_deref()
+                        .filter(|_| args.voice_input.is_some()),
+                    slot: Some(player_slot.clone()),
+                    spoken: Some(spoken.clone()),
+                };
+                if wake_active {
+                    wake_until =
+                        Some(Instant::now() + std::time::Duration::from_secs(followup_secs));
+                }
+                // 截图、LLM 和 TTS 都在可被插话取消的任务内。
+                respond_fut = Some(Box::pin(async move {
+                    vision::observe(config, &mut turn, timing.is_some(), team.as_deref()).await;
+                    voice_respond(pipeline, turn, llm, output, timing).await
+                }));
+                println!("[listen] 回答中（开口可打断）...");
+            } else if !input_open {
+                println!("[listen] 音频流结束，退出");
+                break;
             }
-            let fut = voice_respond(
-                pipeline,
-                prompt,
-                llm,
-                true,
-                sink,
-                None,
-                Some((interrupt_flag.clone(), player_slot.clone())),
-            );
-            respond_fut = Some(Box::pin(fut));
-            println!("[listen] 回答中（开口可打断）...");
-            continue;
         }
 
-        let mut fut = respond_fut.take().unwrap();
+        let deadline = alerts.deadline();
         tokio::select! {
             biased;
-            ev = ev_rx.recv() => {
-                match ev {
-                    Some(VadEvent::SpeechStarted) => {
-                        respond_fut = Some(fut);
-                        if !interrupt_flag.load(Ordering::SeqCst) {
-                            interrupt_flag.store(true, Ordering::SeqCst);
-                            if let Some(state) = player_slot.lock().unwrap().clone() {
-                                state.lock().unwrap().interrupt();
-                            }
-                            println!("[barge-in] 检测到你开口，已打断当前播报");
+            ev = ev_rx.recv(), if input_open => match ev {
+                Some(VadEvent::SpeechStarted) => {
+                    speaking = true;
+                    println!("[listen] 听到说话...");
+                    if respond_fut.take().is_some() {
+                        alerts.cancel();
+                        let played = speech::interrupt(&player_slot);
+                        if played && game_ctx.remember_question(topic.take(), &spoken.lock().unwrap(), Instant::now()+followup_window) && wake_active {
+                            wake_until = Some(Instant::now()+followup_window);
                         }
-                    }
-                    Some(VadEvent::KeywordSpotted(_kw)) => {
-                        respond_fut = Some(fut);
-                        if wake_active {
-                            wake_until = Some(
-                                Instant::now()
-                                    + std::time::Duration::from_secs(followup_secs),
-                            );
-                        }
-                    }
-                    Some(VadEvent::Segment(samples)) => {
-                        respond_fut = Some(fut);
-                        if samples.len() >= 4000 {
-                            let text = pipeline.transcribe_segment(&samples)?;
-                            if !text.trim().is_empty() {
-                                println!("[listen] 你(打断期间): {text}");
-                                pending_text = Some(text);
-                            }
-                        }
-                    }
-                    None => {
-                        let _ = fut.as_mut().await;
-                        println!("[listen] 麦克风流结束，退出");
-                        break 'listen;
+                        prefix = active_question.take().and_then(|q| q.continuation(Instant::now(), played));
+                        println!("[barge-in] 检测到你开口，已打断当前播报");
                     }
                 }
-            }
+                Some(VadEvent::KeywordSpotted(kw)) => {
+                    if wake_active {
+                        wake_until = Some(Instant::now() + std::time::Duration::from_secs(followup_secs));
+                        println!("[listen] 唤醒词「{kw}」命中，进入 {followup_secs}s 对话窗口");
+                    }
+                }
+                Some(VadEvent::Segment { samples, speech_end }) => {
+                    speaking = false;
+                    let previous = prefix.take();
+                    if wake_active && wake_until.is_none() {
+                        continue;
+                    }
+                    if let Some(mut question) = Question::recognize(pipeline, &samples, speech_end)? {
+                        if wake_active && question.text.trim_matches(|c: char| !c.is_alphanumeric()) == wake_word_str {
+                            wake_until = Some(Instant::now() + std::time::Duration::from_secs(followup_secs));
+                            println!("[listen] 唤醒词听到，进入 {followup_secs}s 对话窗口");
+                        } else {
+                            if let Some(previous) = previous {
+                                question.text.insert_str(0, &previous);
+                            }
+                            println!("[listen] 你: {}", question.text);
+                            pending_question = Some(question);
+                        }
+                    }
+                }
+                None => {
+                    // 文件读完时仍可能有正在播放的回答或已排队的提醒。
+                    input_open = false;
+                    speaking = false;
+                    gsi_rx = None;
+                }
+            },
+            // 先消费同时就绪的状态变更，再允许识图、合成或送播继续。
             gsi = async { gsi_rx.as_mut().expect("guarded by if").recv().await }, if gsi_rx.is_some() => {
-                respond_fut = Some(fut);
-                match gsi {
-                    Some(payload) => {
-                        if let Some(p) = game_ctx.process(&payload, store) {
-                            println!("[gsi->voice] 回答中收到提醒事件，已排队");
-                            pending_alert = Some(p);
-                        }
+                if let Some(payload) = gsi {
+                    let epoch = game_ctx.dialogue_epoch;
+                    let stop_alert = alerts.update(&mut game_ctx, &payload, store, Instant::now());
+                    let reset = epoch != game_ctx.dialogue_epoch;
+                    // 只取消已过时的交战判断。其他问题仍由玩家优先，绝不抢在玩家说话时播报。
+                    let stale_decision = live_decision && active_question.is_some()
+                        && alerts.supersedes_live_decision(&game_ctx);
+                    if stale_decision {
+                        active_question = None;
                     }
-                    None => {
-                        println!("[gsi] 数据流结束，不再接收对局事件");
-                        gsi_rx = None;
+                    if reset {
+                        prefix = None;
+                        active_question = None;
+                        pending_question = None;
                     }
+                    if stop_alert || reset || stale_decision {
+                        respond_fut = None;
+                        speech::interrupt(&player_slot);
+                        topic = None;
+                        println!("[coach] 局势已变，停止旧提醒或回答");
+                    }
+                } else {
+                    println!("[gsi] 数据流结束，不再接收对局事件");
+                    gsi_rx = None;
                 }
             }
-            res = &mut fut => {
+            _ = alert_timeout(deadline) => {
+                alerts.cancel();
                 respond_fut = None;
+                speech::interrupt(&player_slot);
+                topic = None;
+                println!("[coach] 主动提醒已过期，停止播报");
+            }
+            res = async { respond_fut.as_mut().expect("guarded by if").await }, if respond_fut.is_some() => {
+                respond_fut = None;
+                let question = active_question.take();
                 *player_slot.lock().unwrap() = None;
+                let said = std::mem::take(&mut *spoken.lock().unwrap());
+                if res.is_ok() && !said.is_empty() {
+                    let now = Instant::now();
+                    game_ctx.delivered(question.as_ref().map(|q|q.text.as_str()),&said,store,now);
+                    alerts.complete(&mut game_ctx, now);
+                } else {
+                    alerts.cancel();
+                }
+                if res.is_ok() && game_ctx.remember_question(topic.take(), &said, Instant::now()+followup_window) {
+                    println!("[coach] 等待口头补充，{followup_secs}秒内可直接回答");
+                    if wake_active {
+                        wake_until = Some(Instant::now()+followup_window);
+                    }
+                }
                 if let Err(e) = res {
                     println!("[listen] 回答出错: {e:#}（继续聆听）");
                 }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)), if respond_fut.is_none() => {
+                println!("[listen] 聆听中...");
             }
         }
     }
@@ -1458,19 +1055,21 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
             return run_voice_bench(args, config).await;
         }
         let sink = playback_sink_kind(args)?;
-        let pipeline = make_local_pipeline(args, config, args.tts_backend.as_deref())?;
+        let pipeline = std::sync::Arc::new(make_local_pipeline(
+            args,
+            config,
+            args.tts_backend.as_deref(),
+        )?);
 
         if let Some(text) = &args.voice_tts_text {
             // 按小句逐段合成并（可选）流式送播：长文本不必等全合成完才出声。
             let streaming = args.play || sink == d2buddy_voice::local::PlaybackSink::Null;
+            let started = Instant::now();
             let mut player = if streaming {
                 let p = d2buddy_voice::local::StreamingPlayer::new(
                     pipeline.tts_sample_rate() as u32,
                     sink,
                 )?;
-                if pipeline.tts_backend() == "kokoro" {
-                    p.set_prebuffer_seconds(2.0);
-                }
                 Some(p)
             } else {
                 None
@@ -1486,24 +1085,18 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
             let mut all_samples: Vec<f32> = Vec::new();
             let mut rate: i32 = 0;
             let mut synth_total = std::time::Duration::ZERO;
-            let mut first = true;
             for clause in &clauses {
                 let clause = clause.trim();
-                if clause.chars().count() < 2 {
+                if !clause.chars().any(char::is_alphanumeric) {
                     continue;
+                }
+                if !all_samples.is_empty() {
+                    speech::add_pause(player.as_ref(), &mut all_samples, rate)?;
                 }
                 let t0 = Instant::now();
                 let (samples, r) = pipeline.synthesize(clause)?;
                 synth_total += t0.elapsed();
                 rate = r;
-                if !first {
-                    let gap = vec![0.0f32; r as usize * 150 / 1000];
-                    all_samples.extend_from_slice(&gap);
-                    if let Some(p) = &player {
-                        p.send(&gap, r as u32)?;
-                    }
-                }
-                first = false;
                 all_samples.extend_from_slice(&samples);
                 if let Some(p) = &player {
                     p.send(&samples, r as u32)?;
@@ -1532,7 +1125,8 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                 p.finish();
                 let st = state.lock().unwrap();
                 println!(
-                    "[stream] sink={sink:?} 已播 {:.2}s, 断流停顿 {:.2}s",
+                    "[stream] sink={sink:?} 首音延迟(自合成开始) {:?}, 已播 {:.2}s, 断流停顿 {:.2}s",
+                    st.first_voice_at().map(|t| t.duration_since(started)),
                     st.played_samples() as f64 / dev_rate.max(1) as f64,
                     st.underrun_samples() as f64 / dev_rate.max(1) as f64
                 );
@@ -1560,57 +1154,14 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
             let wake = resolve_wake_word(config, args.wake_word.as_deref());
             let hits = pipeline.detect_wake_word_in_file(wav, &wake)?;
             if hits.is_empty() {
-                println!("[kws-test] 未检测到唤醒词「{wake}」（文件: {}）", wav.display());
+                println!(
+                    "[kws-test] 未检测到唤醒词「{wake}」（文件: {}）",
+                    wav.display()
+                );
             } else {
                 for (t, kw) in hits {
                     println!("[kws-test] {t:.2}s 命中: {kw}");
                 }
-            }
-            return Ok(());
-        }
-
-        if args.vision_test {
-            // 全屏截图 -> 裁剪游戏窗口 -> 整窗分析（小地图+记分板装备）。
-            // --vision-save 可把游戏窗口截图存盘用于校准 ROI/记分板几何（仅测试模式）。
-            match d2buddy_vision::capture_game_window() {
-                Ok(img) => {
-                    if let Some(p) = &args.vision_save {
-                        match img.save(p) {
-                            Ok(()) => println!("[vision-test] 游戏窗口截图已保存: {}", p.display()),
-                            Err(e) => println!("[vision-test] 保存截图失败: {e}"),
-                        }
-                    }
-                    if config.vision.provider == "vlm" {
-                        match resolve_vlm_settings(config) {
-                            Ok((base, model, key)) => {
-                                match d2buddy_vision::analyze_image_vlm(
-                                    &img,
-                                    &base,
-                                    &model,
-                                    key.as_deref(),
-                                    None,
-                                )
-                                .await
-                                {
-                                    Ok(s) => println!("[vision-test] VLM: {s}"),
-                                    Err(e) => println!("[vision-test] VLM 失败: {e}"),
-                                }
-                            }
-                            Err(e) => println!("[vision-test] VLM 配置不可用: {e}"),
-                        }
-                    } else {
-                        let templates = d2buddy_vision::load_item_templates(
-                            d2buddy_vision::CORE_ITEMS,
-                            Path::new("models/item-icons"),
-                        );
-                        // 自测模式无 GSI 上下文：own_team=None 时扫描全部 10 行。
-                        println!(
-                            "[vision-test] {}",
-                            d2buddy_vision::analyze_full_window(&img, &config.vision, None, &templates)
-                        );
-                    }
-                }
-                Err(e) => println!("[vision-test] 失败: {e}"),
             }
             return Ok(());
         }
@@ -1625,11 +1176,20 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
             let llm = make_llm(&config.llm);
             return voice_respond(
                 &pipeline,
-                build_question_prompt(&tr.text, None, store),
+                coach::Turn::plain(build_question_prompt(
+                    &tr.text,
+                    None,
+                    store,
+                    config.coach_mode,
+                )),
                 llm.as_ref(),
-                args.play,
-                sink,
-                args.output_wav.as_deref(),
+                Output {
+                    play: args.play,
+                    sink,
+                    wav: args.output_wav.as_deref(),
+                    slot: None,
+                    spoken: None,
+                },
                 None,
             )
             .await;
@@ -1652,16 +1212,7 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
             }
             let wake_word = resolve_wake_word(config, args.wake_word.as_deref());
             // 模式口径解析：CLI --game-mode > 配置 game_mode（auto/空视为自动）。
-            let mode_override = args
-                .game_mode
-                .clone()
-                .filter(|s| !s.trim().is_empty() && s.trim() != "auto")
-                .or_else(|| {
-                    config
-                        .game_mode
-                        .clone()
-                        .filter(|s| !s.trim().is_empty() && s.trim() != "auto")
-                });
+            let mode_override = mode_override(args, config);
             return run_voice_listen(
                 &pipeline,
                 llm.as_ref(),
@@ -1671,6 +1222,7 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                 wake_word,
                 mode_override,
                 gsi_rx,
+                args,
             )
             .await;
         }
@@ -1693,11 +1245,20 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                 // 麦克风模式强制播放回答；--output-wav 若给出则每轮覆盖保存。
                 voice_respond(
                     &pipeline,
-                    build_question_prompt(&tr.text, None, store),
+                    coach::Turn::plain(build_question_prompt(
+                        &tr.text,
+                        None,
+                        store,
+                        config.coach_mode,
+                    )),
                     llm.as_ref(),
-                    true,
-                    sink,
-                    args.output_wav.as_deref(),
+                    Output {
+                        play: true,
+                        sink,
+                        wav: args.output_wav.as_deref(),
+                        slot: None,
+                        spoken: None,
+                    },
                     None,
                 )
                 .await?;
@@ -1720,7 +1281,7 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
 async fn run_demo(store: &MetaStore, llm_cfg: &LlmConfig) -> Result<()> {
     println!("=== D2Buddy AI Phase 1 demo（合成 GSI 帧回放，关闭冷却以便观察每个事件）===");
     let llm = make_llm(llm_cfg);
-    let mut sm = StateMachine::new(TriggerConfig::no_cooldown());
+    let mut ctx = GameContext::demo();
     let t0 = Instant::now();
 
     let frames: Vec<(&str, &str)> = vec![
@@ -1734,11 +1295,23 @@ async fn run_demo(store: &MetaStore, llm_cfg: &LlmConfig) -> Result<()> {
     for (i, (label, json)) in frames.iter().enumerate() {
         println!("\n--- {label} ---");
         let payload: GsiPayload = d2buddy_gsi::parse_payload(json.as_bytes())?;
-        let snapshot = GameSnapshot::from(&payload);
-        handle_snapshot(&mut sm, snapshot, t0 + std::time::Duration::from_secs(i as u64 * 10), store, llm.as_ref(), true).await?;
+        handle_demo_snapshot(
+            &mut ctx,
+            &payload,
+            t0 + std::time::Duration::from_secs(i as u64 * 10),
+            store,
+            llm.as_ref(),
+        )
+        .await?;
     }
     println!("\n=== demo 结束：GSI 解析 -> 差分 -> 防刷屏(演示关闭) -> meta 摘要 -> LLM 提示 全链路已跑通 ===");
     Ok(())
+}
+
+fn print_buildings(payload: &GsiPayload) {
+    for (team, name, hp) in payload.buildings() {
+        println!("[building] {team} {name} {}/{}", hp.health, hp.max_health);
+    }
 }
 
 async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<()> {
@@ -1748,38 +1321,90 @@ async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<(
 
     println!("[gsi] listening on http://{addr}/  (POST from Dota 2 client)");
     println!("[gsi] 未安装 cfg 时运行: d2buddy-ai --print-gsi-cfg 查看内容，或 --install-gsi-cfg 自动写入");
-    if config.vision.enabled {
-        println!("[vision] enabled in config, but Phase 3 未实现 — 本阶段忽略");
+    if config.vision.enabled && config.vision.capture_on_alert {
+        println!(
+            "[vision] 关键提醒缺信息时会核对一帧前台游戏，模式 {}",
+            config.vision.provider
+        );
     }
     if config.voice.enabled && config.voice.trigger_mode != d2buddy_voice::TriggerMode::OpenMicVad {
-        println!("[voice] trigger_mode={:?} 已配置，但 Phase 2 未实现 — 本阶段仅文本输出", config.voice.trigger_mode);
+        println!(
+            "[voice] trigger_mode={:?} 已配置，但 Phase 2 未实现 — 本阶段仅文本输出",
+            config.voice.trigger_mode
+        );
     }
 
-    let server_tx = tx.clone();
-    let server = tokio::spawn(async move { d2buddy_gsi::serve(addr, server_tx).await });
+    let server = tokio::spawn(d2buddy_gsi::serve(addr, tx));
 
     let llm = make_llm(&config.llm);
-    let mut sm = StateMachine::new(TriggerConfig::default());
+    let mut ctx = GameContext::live(
+        mode_override(args, config),
+        config.practice_path.as_deref(),
+        config.coach_mode,
+    );
+    ctx.enable_dashboard(config.auto_dashboard);
+    let mut alerts = coach::AlertQueue::default();
+    let mut output = None;
+    let llm = llm.as_ref();
     println!("[core] state machine ready. Waiting for Dota 2 GSI pushes... (Ctrl+C to stop)");
-    while let Some(payload) = rx.recv().await {
-        if server.is_finished() {
-            break;
+    loop {
+        if output.is_none() {
+            if let Some(mut turn) = alerts.start(&ctx, Instant::now()) {
+                let team = ctx.player_team();
+                output = Some(Box::pin(async move {
+                    vision::observe(config, &mut turn, false, team.as_deref()).await;
+                    print!("        教练: ");
+                    let _ = std::io::stdout().flush();
+                    let text = print_advice_streaming(llm, &turn).await;
+                    println!();
+                    !text.is_empty()
+                }));
+            }
         }
-        let snapshot = GameSnapshot::from(&payload);
-        handle_snapshot(&mut sm, snapshot, Instant::now(), &store, llm.as_ref(), args.verbose_snapshots).await?;
+        let deadline = alerts.deadline();
+        tokio::select! {
+            biased;
+            data = rx.recv() => {
+                let Some(payload) = data else { break };
+                if alerts.update(&mut ctx, &payload, &store, Instant::now()) {
+                    output = None;
+                    println!("\n[coach] 局势已变，停止旧提醒");
+                }
+                if args.verbose_snapshots {
+                    print_buildings(&payload);
+                    if let Some(summary) = ctx.summary(&store) {
+                        println!("  [snapshot] {summary}");
+                    }
+                }
+            }
+            _ = alert_timeout(deadline) => {
+                alerts.cancel();
+                output = None;
+                println!("\n[coach] 主动提醒已过期，停止输出");
+            }
+            sent = async { output.as_mut().expect("guarded by if").await }, if output.is_some() => {
+                output = None;
+                if sent {
+                    alerts.complete(&mut ctx, Instant::now());
+                } else {
+                    alerts.cancel();
+                }
+            }
+        }
     }
-    server.abort();
-    Ok(())
+    server.await?
 }
 
 const FRAME_DRAFT_1: &str = r#"{
   "provider": {"name": "Dota 2", "appid": 570},
+  "player": {"team_name": "radiant"},
   "map": {"game_state": "DOTA_GAMERULES_STATE_HERO_SELECTION", "clock_time": 0},
   "draft": {"team2": {"picks": ["npc_dota_hero_antimage"]}, "team3": {"picks": []}}
 }"#;
 
 const FRAME_DRAFT_2: &str = r#"{
   "provider": {"name": "Dota 2", "appid": 570},
+  "player": {"team_name": "radiant"},
   "map": {"game_state": "DOTA_GAMERULES_STATE_HERO_SELECTION", "clock_time": 20},
   "draft": {"team2": {"picks": ["npc_dota_hero_antimage"]}, "team3": {"picks": ["npc_dota_hero_axe"]}}
 }"#;
@@ -1813,30 +1438,63 @@ const FRAME_POSTGAME: &str = r#"{
                      "item2": {"name": "item_manta"}, "item3": {"name": "item_abyssal_blade"}}}
 }"#;
 
+mod gsi_check;
+mod watch;
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
     let args = parse_args()?;
 
-    if args.print_gsi_cfg {
-        print!("{}", d2buddy_gsi::cfg_content(args.port.unwrap_or(3000)));
-        return Ok(());
-    }
-    if args.install_gsi_cfg {
-        let port = args.port.unwrap_or(3000);
+    if args.check_gsi || args.print_gsi_cfg || args.install_gsi_cfg {
+        let port = match args.port {
+            Some(port) => port,
+            None => load_config(args.config.as_deref())?.gsi_port,
+        };
+        if args.check_gsi {
+            return gsi_check::run(port);
+        }
+        if args.print_gsi_cfg {
+            print!("{}", d2buddy_gsi::cfg_content(port));
+            return Ok(());
+        }
+
         let candidates = d2buddy_gsi::candidate_cfg_paths();
-        // 优先选择父目录真实存在的候选路径，避免在未安装 Dota 的机器上乱建目录。
+        // 首次安装时 gamestate_integration 子目录可能尚未创建。
         let chosen = candidates
             .iter()
-            .find(|p| p.parent().map(|d| d.exists()).unwrap_or(false))
-            .or_else(|| candidates.first())
-            .context("no candidate cfg path (HOME not set?)")?;
+            .find(|p| p.ancestors().nth(2).is_some_and(Path::is_dir))
+            .context("未找到 Dota 2 的 game/dota/cfg，请用 --print-gsi-cfg 手动安装")?;
         d2buddy_gsi::write_cfg(chosen, port)?;
         println!("[gsi] cfg written to {}", chosen.display());
-        println!("重启 Dota 2 后客户端将把状态推送到 http://127.0.0.1:{port}/");
+        println!("在 Steam 的 Dota 2 启动选项添加 -gamestateintegration 并重启游戏，状态将推送到 http://127.0.0.1:{port}/");
         return Ok(());
     }
 
+    #[cfg(feature = "replay")]
+    if args.study_lanes {
+        let path = args.replay.as_deref().context("缺少录像路径")?;
+        return replay::run(path, None);
+    }
     let config = load_config(args.config.as_deref())?;
+    if let Some(dir) = &args.gsi_dump {
+        return d2buddy_gsi::recording::capture(
+            ([127, 0, 0, 1], args.port.unwrap_or(config.gsi_port)).into(),
+            dir,
+        )
+        .await;
+    }
+    if let Some(_path) = args.replay.as_deref() {
+        #[cfg(feature = "replay")]
+        return replay::run(
+            _path,
+            Some(&load_meta(args.meta.as_deref(), &config.meta_path)?),
+        );
+        #[cfg(not(feature = "replay"))]
+        bail!("--replay 需要带 --features replay 构建");
+    }
+    if args.vision_test {
+        return vision::run_test(&args, &config).await;
+    }
     config.voice.validate().context("voice config invalid")?;
     let mut store = load_meta(args.meta.as_deref(), &config.meta_path)?;
     store.set_bracket(config.stats_bracket);
@@ -1844,7 +1502,46 @@ async fn main() -> Result<()> {
         println!("[meta] winrate bracket preference set to {b}");
     }
 
-    if args.voice_tts_text.is_some() || args.voice_asr_wav.is_some() || args.voice_kws_test.is_some() || args.vision_test || args.voice_chat_wav.is_some() || args.voice_mic || args.voice_listen || args.voice_bench {
+    if args.watch_dota {
+        return watch::run(&args,&config,&store).await;
+    }
+    if let Some(path) = &args.gsi_replay {
+        let mut ctx = GameContext::live(mode_override(&args, &config), None, config.coach_mode);
+        let start = Instant::now();
+        let mut candidates = 0;
+        let mut last_outlook = None;
+        let frames = d2buddy_gsi::recording::replay(path, |elapsed, payload| {
+            let now = start.checked_add(elapsed).context("时间超出范围")?;
+            for turn in ctx.process_at(&payload, &store, now) {
+                candidates += 1;
+                println!("[{}ms] 候选 {}", elapsed.as_millis(), turn.prompt.user);
+            }
+            if args.verbose_snapshots {
+                let outlook = ctx.outlook(&store, now);
+                if outlook != last_outlook {
+                    if let Some(line) = &outlook {
+                        println!("[outlook] {line}");
+                    }
+                    last_outlook = outlook;
+                }
+                print_buildings(&payload);
+                if let Some(summary) = ctx.summary(&store) {
+                    println!("[snapshot] {summary}");
+                }
+            }
+            Ok(())
+        })?;
+        println!("[gsi] {frames} 帧，{candidates} 条候选提醒");
+        return Ok(());
+    }
+    if args.voice_tts_text.is_some()
+        || args.voice_asr_wav.is_some()
+        || args.voice_kws_test.is_some()
+        || args.voice_chat_wav.is_some()
+        || args.voice_mic
+        || args.voice_listen
+        || args.voice_bench
+    {
         return run_voice_mode(&args, &config, &store).await;
     }
 
