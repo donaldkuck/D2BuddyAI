@@ -446,8 +446,11 @@ fn vdf_quoted_strings(text: &str) -> Vec<String> {
         let mut s = String::new();
         while let Some(c) = chars.next() {
             if c == '\\' {
-                if let Some(escaped) = chars.next() {
-                    s.push(escaped);
+                // Preserve literal Windows separators as well as VDF-escaped ones.
+                if matches!(chars.peek(), Some('\\' | '"')) {
+                    s.push(chars.next().unwrap());
+                } else {
+                    s.push(c);
                 }
             } else if c == '"' {
                 break;
@@ -656,6 +659,8 @@ mod tests {
         assert_eq!(libs.len(), 2);
         assert_eq!(libs[0].display().to_string(), r"C:\Program Files (x86)\Steam");
         assert_eq!(libs[1].display().to_string(), r"D:\SteamLibrary");
+        let raw = r#""path" "C:\Program Files (x86)\Steam" "path" "D:\SteamLibrary""#;
+        assert_eq!(parse_libraryfolders(raw), libs);
         assert!(parse_libraryfolders("no quotes here").is_empty());
     }
 
@@ -723,7 +728,8 @@ mod tests {
     #[test]
     fn cfg_content_has_uri_and_token() {
         let cfg = cfg_content(3000);
-        assert_eq!(cfg, include_str!("../../../examples/gamestate_integration_d2buddy.cfg"));
+        let example = include_str!("../../../examples/gamestate_integration_d2buddy.cfg");
+        assert_eq!(cfg, example.replace("\r\n", "\n"));
         assert!(cfg.contains("http://127.0.0.1:3000"));
         assert!(cfg.contains("d2buddy"));
         assert!(cfg.contains(r#""heartbeat" "3.0""#));
