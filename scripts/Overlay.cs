@@ -42,7 +42,8 @@ sealed class Overlay : Form {
     readonly Color muted = Color.FromArgb(176,196,214);
     readonly object gate = new object();
     Frame pending, latest;
-    bool hidden, done;
+    bool hidden, done, leftSide, forceCompact;
+    int opacityStep;
     float scale;
 
     Overlay() {
@@ -58,9 +59,13 @@ sealed class Overlay : Form {
     }
 
     void Receive(string line) {
-        if (line == "toggle") {
-            lock (gate) hidden = !hidden;
-            return;
+        lock (gate) {
+            switch (line) {
+                case "toggle": hidden = !hidden; return;
+                case "side": leftSide = !leftSide; return;
+                case "compact": forceCompact = !forceCompact; return;
+                case "opacity": opacityStep = (opacityStep + 1) % 3; return;
+            }
         }
         Frame f;
         try { f = json.Deserialize<Frame>(line); }
@@ -91,11 +96,11 @@ sealed class Overlay : Form {
           catch (System.ComponentModel.Win32Exception) { return false; }
     }
 
-    static Rectangle Placement(Rectangle area, float ratio, out bool small) {
+    Rectangle Placement(Rectangle area, float ratio, out bool small) {
         float w = area.Width / ratio, h = area.Height / ratio;
-        small = w < 1280 || h < 800;
+        small = forceCompact || w < 1280 || h < 800;
         if (w < 640 || h < 360) return Rectangle.Empty;
-        return new Rectangle(area.Right - (int)Math.Round(326 * ratio),
+        return new Rectangle(leftSide ? area.Left + (int)Math.Round(18 * ratio) : area.Right - (int)Math.Round(326 * ratio),
             area.Top + (int)Math.Round(Math.Max(52, h * .09) * ratio),
             (int)Math.Round(308 * ratio), (int)Math.Round((small ? 112 : 218) * ratio));
     }
@@ -112,7 +117,7 @@ sealed class Overlay : Form {
             if (GetDpiForMonitor(MonitorFromWindow(front, 2), 0, out x, out y) == 0 && x > 0)
                 scale = x / 96f;
         }
-        return Placement(area, scale, out compact);
+        lock (gate) return Placement(area, scale, out compact);
     }
 
     bool stale;
@@ -121,6 +126,8 @@ sealed class Overlay : Form {
         lock (gate) {
             if (done) { Application.ExitThread(); return; }
             hide = hidden;
+            double alpha = .93 * (1 - .15 * opacityStep);
+            if (Math.Abs(Opacity - alpha) > .001) Opacity = alpha;
             latest = pending;
             stale = age.ElapsedMilliseconds >= 8000;
         }
@@ -176,7 +183,15 @@ sealed class Overlay : Form {
             using (var bmp = new Bitmap(Width,Height))
                 DrawToBitmap(bmp,ClientRectangle);
         }
-        return true;
+        var wide = new Rectangle(-1920,0,1920,1080);
+        Receive("side"); Receive("compact"); Receive("opacity");
+        Tick(null, EventArgs.Empty);
+        var frame = Placement(wide, 1, out compact);
+        if (frame.Left != -1902 || frame.Height != 112 || Math.Abs(Opacity - .93*.85) > .01) return false;
+        Receive("side"); Receive("compact"); Receive("opacity"); Receive("opacity");
+        Tick(null, EventArgs.Empty);
+        frame = Placement(wide, 1, out compact);
+        return hidden && frame.Right == -18 && frame.Height == 218 && Math.Abs(Opacity - .93) < .01;
     }
 
     [STAThread]

@@ -527,14 +527,20 @@ fn dashboard_updates_only_after_saved_game() {
             continue;
         }
         let page = std::fs::read_to_string(&board).unwrap();
-        let data = page
-            .split_once("const historyRows=")
-            .unwrap()
-            .1
-            .split_once(";\n")
-            .unwrap()
-            .0;
-        let rows: Vec<serde_json::Value> = serde_json::from_str(data).unwrap();
+        // A Windows checkout can embed CRLF in the HTML template.
+        let rows_json = |text: &str| {
+            text.split_once("const historyRows=")
+                .and_then(|(_, tail)| tail.lines().next())
+                .and_then(|line| line.strip_suffix(';'))
+                .expect("missing dashboard history")
+                .to_owned()
+        };
+        let data = rows_json(&page);
+        assert_eq!(
+            data,
+            rows_json(&page.lines().collect::<Vec<_>>().join("\r\n"))
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&data).unwrap();
         assert_eq!(rows.len(), i as usize + 1);
         assert_eq!(rows.last().unwrap()["five"], 17 + i);
         assert_eq!(rows[0]["hero"], "大地之灵");

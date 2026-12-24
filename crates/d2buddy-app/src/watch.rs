@@ -48,7 +48,7 @@ pub(super) async fn run(args: &Args, cfg: &AppConfig, store: &MetaStore) -> Resu
         ctx.enable_dashboard(cfg.auto_dashboard);
         while commands.try_recv().is_ok() {}
         println!(
-            "[联动] 输入 1 至 5 并回车设置本局位置，输入 0 清除，输入 s 查看推送状态，h 切换面板。"
+            "[联动] 输入 1 至 5 并回车设置本局位置，输入 0 清除，输入 s 查看推送状态，h 显隐，p 换边，c 紧凑，o 调透明度。"
         );
         session(
             &mut commands,
@@ -88,7 +88,19 @@ async fn session(
                         None=>println!("[联动] 尚未收到 GSI 推送。"),
                         Some(at)=>println!("[联动] 上一帧距今 {} 秒。",at.elapsed().as_secs()),
                     },
-                    "h"=>if let Some(tx)=&panel{let _=tx.try_send("toggle".into());},
+                    key @ ("h" | "p" | "c" | "o") => {
+                        let command = match key {
+                            "h" => "toggle",
+                            "p" => "side",
+                            "c" => "compact",
+                            _ => "opacity",
+                        };
+                        match &panel {
+                            Some(tx) if tx.try_send(command.into()).is_ok() => println!("[联动] 已发送面板指令 {key}"),
+                            Some(_) => eprintln!("[联动] 面板忙或已退出，指令未发送。"),
+                            None => eprintln!("[联动] 当前未启用面板。"),
+                        }
+                    },
                     n=>{ctx.watch_role(n);displayed=None;},
                 }
             }

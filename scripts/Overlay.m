@@ -12,7 +12,8 @@ static NSTextField *status, *advice, *outlook, *goal;
 static NSColor *mint;
 static NSDictionary *latest;
 static double received;
-static BOOL hidden;
+static BOOL hidden, leftSide, forceCompact;
+static int opacityStep;
 
 static NSTextField *label(NSString *title, int x, int y, int width, int size, int lines, NSColor *color) {
     NSTextField *field = [NSTextField wrappingLabelWithString:title];
@@ -30,9 +31,9 @@ static NSTextField *label(NSString *title, int x, int y, int width, int size, in
 // AppKit points, including negative coordinates on secondary screens.
 static NSRect placement(NSRect area) {
     if (area.size.width < 640 || area.size.height < 360) return NSZeroRect;
-    CGFloat height = area.size.width < 1280 || area.size.height < 800 ? 112 : 218;
+    CGFloat height = forceCompact || area.size.width < 1280 || area.size.height < 800 ? 112 : 218;
     CGFloat gap = MAX(52, round(area.size.height * .09));
-    return NSMakeRect(NSMaxX(area)-326, NSMaxY(area)-gap-height, 308, height);
+    return NSMakeRect(leftSide ? NSMinX(area)+18 : NSMaxX(area)-326, NSMaxY(area)-gap-height, 308, height);
 }
 
 static NSRect gameArea(pid_t pid) {
@@ -91,8 +92,16 @@ static void refresh(void) {
 }
 
 static void update(NSData *line) {
-    if ([line isEqual:[@"toggle\n" dataUsingEncoding:NSUTF8StringEncoding]]) {
-        hidden = !hidden;
+    if (line.length <= 10) {
+        NSString *cmd = [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding];
+        cmd = [cmd stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+        if ([cmd isEqual:@"toggle"]) hidden = !hidden;
+        else if ([cmd isEqual:@"side"]) leftSide = !leftSide;
+        else if ([cmd isEqual:@"compact"]) forceCompact = !forceCompact;
+        else if ([cmd isEqual:@"opacity"]) {
+            opacityStep = (opacityStep + 1) % 3;
+            panel.alphaValue = 1.0 - .15 * opacityStep;
+        } else return;
         followGame();
     } else {
         NSDictionary *data = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
@@ -154,6 +163,17 @@ int main(int argc, char **argv) {
                 assert(!advice.hidden && !status.hidden && outlook.hidden == (frame.size.height == 112));
                 assert(NSContainsRect(panel.contentView.bounds, advice.frame));
             }
+            NSRect wide = NSMakeRect(-1920, 0, 1920, 1080);
+            update([@"side\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            update([@"compact\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            update([@"opacity\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            assert(NSMinX(placement(wide)) == -1902 && placement(wide).size.height == 112);
+            assert(fabs(panel.alphaValue - .85) < .01);
+            update([@"side\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            update([@"compact\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            for (int i=0; i<2; i++) update([@"opacity\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            assert(NSMaxX(placement(wide)) == -18 && placement(wide).size.height == 218);
+            assert(panel.alphaValue == 1 && hidden);
             received -= 9;
             refresh();
             assert([outlook.stringValue isEqual:@"—"] && ![advice.stringValue isEqual:@"测试提醒"]);
