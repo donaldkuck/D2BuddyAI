@@ -31,7 +31,8 @@ static NSTextField *label(NSString *title, int x, int y, int width, int size, in
 // AppKit points, including negative coordinates on secondary screens.
 static NSRect placement(NSRect area) {
     if (area.size.width < 640 || area.size.height < 360) return NSZeroRect;
-    CGFloat height = forceCompact || area.size.width < 1280 || area.size.height < 800 ? 112 : 218;
+    BOOL active = [latest[@"compact"] isEqual:@YES] && NSProcessInfo.processInfo.systemUptime - received < 8;
+    CGFloat height = forceCompact || active || area.size.width < 1280 || area.size.height < 800 ? 112 : 218;
     CGFloat gap = MAX(52, round(area.size.height * .09));
     return NSMakeRect(leftSide ? NSMinX(area)+18 : NSMaxX(area)-326, NSMaxY(area)-gap-height, 308, height);
 }
@@ -174,7 +175,18 @@ int main(int argc, char **argv) {
             for (int i=0; i<2; i++) update([@"opacity\n" dataUsingEncoding:NSUTF8StringEncoding]);
             assert(NSMaxX(placement(wide)) == -18 && placement(wide).size.height == 218);
             assert(panel.alphaValue == 1 && hidden);
+            NSMutableDictionary *busy = latest.mutableCopy;
+            busy[@"compact"] = @YES;
+            update([NSJSONSerialization dataWithJSONObject:busy options:0 error:nil]);
+            assert(placement(wide).size.height == 112);
+            update([@"compact\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            update([NSData dataWithContentsOfFile:@"scripts/overlay-test.json"]);
+            assert(placement(wide).size.height == 112);
+            update([@"compact\n" dataUsingEncoding:NSUTF8StringEncoding]);
+            assert(placement(wide).size.height == 218);
+            update([NSJSONSerialization dataWithJSONObject:busy options:0 error:nil]);
             received -= 9;
+            assert(placement(wide).size.height == 218);
             refresh();
             assert([outlook.stringValue isEqual:@"—"] && ![advice.stringValue isEqual:@"测试提醒"]);
             puts("Overlay checks passed");

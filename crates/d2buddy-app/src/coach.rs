@@ -5,6 +5,7 @@ mod conversation;
 mod growth;
 mod lanes;
 mod matchups;
+mod panel;
 mod practice;
 mod rotations;
 mod strategy;
@@ -503,6 +504,7 @@ pub(super) struct GameContext {
     latest: Option<GameSnapshot>,
     lane: Option<d2buddy_meta::Lane>,
     practice: practice::Practice,
+    panel_focus: panel::PanelFocus,
     tempo: tempo::Tempo,
     matchups: matchups::Matchups,
     /// 用户显式指定的模式口径（CLI --game-mode 或配置 game_mode，非 auto 时优先）。
@@ -554,6 +556,7 @@ impl GameContext {
             latest: None,
             lane: None,
             practice: Default::default(),
+            panel_focus: Default::default(),
             tempo: Default::default(),
             matchups: Default::default(),
             mode_override,
@@ -578,6 +581,10 @@ impl GameContext {
             practice: practice::Practice::open(path),
             ..Self::new(mode_override)
         }
+    }
+
+    pub(super) fn panel_compact(&self, now: Instant) -> bool {
+        self.panel_focus.compact(now)
     }
 
     pub(super) fn panel_state(
@@ -606,7 +613,10 @@ impl GameContext {
             .map(|t| format!("{:02}:{:02}", t / 60, t % 60))
             .unwrap_or_default();
         let outlook = self.outlook(store, now).unwrap_or_default();
-        serde_json::json!({"advice":advice,"outlook":outlook,"goal":goal,"clock":clock})
+        serde_json::json!({
+            "advice": advice, "outlook": outlook, "goal": goal, "clock": clock,
+            "compact": self.panel_compact(now),
+        })
     }
 
     pub(super) fn watch_role(&mut self, number: &str) {
@@ -1045,6 +1055,9 @@ impl GameContext {
             let hero_changed = prev.hero_name.is_some()
                 && snap.hero_name.is_some()
                 && prev.hero_name != snap.hero_name;
+            if new_match || hero_changed || rewound {
+                self.panel_focus = Default::default();
+            }
             if new_match
                 || hero_changed
                 || (rewound && snap.game_state.as_deref() != Some(STATE_POST_GAME))
@@ -1117,6 +1130,7 @@ impl GameContext {
         self.growth.observe(&snap, self.lane, now);
         self.growth.track_pressure(&snap, &self.strategy);
         self.practice.observe(&snap, self.lane, died);
+        self.panel_focus.observe(&snap, now);
         let danger = self.tempo.observe(&snap, self.lane, died);
         #[cfg(any(feature = "voice-local", test))]
         {

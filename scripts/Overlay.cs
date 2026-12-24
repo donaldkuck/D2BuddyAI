@@ -34,6 +34,7 @@ sealed class Overlay : Form {
 
     public sealed class Frame {
         public string clock, advice, outlook, goal;
+        public bool compact;
         public Frame() {}
     }
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
@@ -98,7 +99,7 @@ sealed class Overlay : Form {
 
     Rectangle Placement(Rectangle area, float ratio, out bool small) {
         float w = area.Width / ratio, h = area.Height / ratio;
-        small = forceCompact || w < 1280 || h < 800;
+        small = forceCompact || (!stale && latest != null && latest.compact) || w < 1280 || h < 800;
         if (w < 640 || h < 360) return Rectangle.Empty;
         return new Rectangle(leftSide ? area.Left + (int)Math.Round(18 * ratio) : area.Right - (int)Math.Round(326 * ratio),
             area.Top + (int)Math.Round(Math.Max(52, h * .09) * ratio),
@@ -191,7 +192,19 @@ sealed class Overlay : Form {
         Receive("side"); Receive("compact"); Receive("opacity"); Receive("opacity");
         Tick(null, EventArgs.Empty);
         frame = Placement(wide, 1, out compact);
-        return hidden && frame.Right == -18 && frame.Height == 218 && Math.Abs(Opacity - .93) < .01;
+        if (!hidden || frame.Right != -18 || frame.Height != 218 || Math.Abs(Opacity - .93) >= .01) return false;
+        var busy = new Frame { clock="02:16", goal="", advice="撤退", outlook="", compact=true };
+        Receive(json.Serialize(busy));
+        Tick(null, EventArgs.Empty);
+        if (Placement(wide, 1, out compact).Height != 112) return false;
+        stale = true;
+        if (Placement(wide, 1, out compact).Height != 218) return false;
+        Receive("compact");
+        Receive(File.ReadAllText("scripts/overlay-test.json", Encoding.UTF8));
+        Tick(null, EventArgs.Empty);
+        if (Placement(wide, 1, out compact).Height != 112) return false;
+        Receive("compact");
+        return Placement(wide, 1, out compact).Height == 218;
     }
 
     [STAThread]

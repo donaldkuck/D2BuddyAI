@@ -308,6 +308,8 @@ impl Observer for Reader {
 
 #[derive(Default)]
 struct Score {
+    compact_samples: usize,
+    compact_starts: usize,
     frames: usize,
     equipped: usize,
     plans: usize,
@@ -339,6 +341,7 @@ fn audit(
     let mut equipment = false;
     let mut payload = GsiPayload::default();
     let name = track.hero.trim_start_matches("npc_dota_hero_");
+    let mut was_compact = false;
     let mut frames = track.frames.into_iter();
     while let Some(sample) = frames.next() {
         let now = base + Duration::from_millis(sample.wall_ms);
@@ -377,6 +380,10 @@ fn audit(
             speaking = None;
             println!("[{:02}:{:02}] {name} 取消", clock / 60, clock % 60);
         }
+        let compact = coach.panel_compact(now);
+        score.compact_samples += usize::from(compact);
+        score.compact_starts += usize::from(compact && !was_compact);
+        was_compact = compact;
         if speaking.is_none() {
             if let Some(turn) = queue.start(&coach, now) {
                 let Some((line, kind, from_cases)) = turn.replay_plan() else {
@@ -528,6 +535,10 @@ pub fn run(path: &Path, store: Option<&MetaStore>) -> Result<()> {
     println!(
         "交战案例采用 {}，其中中途取消 {}",
         score.matched, score.matched_cancelled
+    );
+    println!(
+        "面板自动精简 {} 次，覆盖 {}/{} 个英雄视角样本",
+        score.compact_starts, score.compact_samples, score.frames
     );
     println!("主装备栏或背包读到物品的样本 {}", score.equipped);
     println!(

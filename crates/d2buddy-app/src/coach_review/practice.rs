@@ -573,7 +573,12 @@ fn overlay_shows_goal_only_for_same_role_without_raw_frame() {
     let fields = fixture.as_object().unwrap();
     assert_eq!(panel.as_object().unwrap().len(), fields.len());
     for (key, sample) in fields {
-        assert!(sample.is_string() && panel[key].is_string(), "{key}");
+        if key == "compact" {
+            assert_eq!(sample, false);
+            assert_eq!(panel[key], false);
+        } else {
+            assert!(sample.is_string() && panel[key].is_string(), "{key}");
+        }
     }
     assert_eq!(panel["clock"], "02:05");
     assert_eq!(panel["advice"], "先看兵线");
@@ -584,4 +589,62 @@ fn overlay_shows_goal_only_for_same_role_without_raw_frame() {
         .as_str()
         .unwrap()
         .contains("18 个"));
+}
+
+#[test]
+fn panel_focus_tracks_personal_pressure_and_recovers() {
+    let store = pro::store();
+    let mut ctx = GameContext::new(None);
+    let start = Instant::now();
+    let mut check = |t: i64, hp, assists, alive, expected| {
+        let mut f = stage(t, 10, None, hp);
+        f.hero.as_mut().unwrap().alive = Some(alive);
+        f.player.as_mut().unwrap().assists = Some(assists);
+        f.map.as_mut().unwrap().radiant_score = Some(t as i32);
+        let at = start + Duration::from_secs(t as u64);
+        ctx.process_at(&f, &store, at);
+        let panel = ctx.panel_state(&store, at, "先撤");
+        assert_eq!(panel["compact"], expected, "clock {t}");
+        assert_eq!(panel["advice"], "先撤");
+    };
+    check(100, 100, 0, true, false);
+    check(101, 89, 0, true, false);
+    check(103, 80, 0, true, true);
+    check(107, 80, 0, true, true);
+    check(109, 80, 0, true, true);
+    check(111, 80, 0, true, false);
+    check(112, 80, 1, true, true);
+    check(113, 0, 1, false, false);
+    check(114, 100, 1, true, false);
+    check(140, 40, 2, true, false);
+    check(141, 15, 2, true, true);
+    assert_eq!(
+        ctx.panel_state(&store, start + Duration::from_secs(149), "")["compact"],
+        false
+    );
+}
+
+#[test]
+fn panel_focus_does_not_cross_matches_or_disconnects() {
+    let store = pro::store();
+    let mut ctx = GameContext::new(None);
+    let start = Instant::now();
+    for (wall, id, kills, expected) in [
+        (0, "100", 0, false),
+        (1, "100", 1, true),
+        (2, "200", 2, false),
+        (3, "200", 3, true),
+        (11, "200", 4, false),
+    ] {
+        let mut frame = stage(120, 10, None, 90);
+        frame.map.as_mut().unwrap().matchid = Some(id.into());
+        frame.player.as_mut().unwrap().kills = Some(kills);
+        let at = start + Duration::from_secs(wall);
+        ctx.process_at(&frame, &store, at);
+        assert_eq!(
+            ctx.panel_state(&store, at, "")["compact"],
+            expected,
+            "wall {wall}"
+        );
+    }
 }
