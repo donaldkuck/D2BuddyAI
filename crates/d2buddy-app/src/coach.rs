@@ -1,5 +1,6 @@
 //! 文本与聆听模式共用的教练判断，不依赖语音设备。
 mod alerts;
+mod build;
 #[cfg(any(feature = "voice-local", test))]
 mod conversation;
 mod growth;
@@ -502,6 +503,8 @@ pub(super) struct GameContext {
     danger: bool,
     notes: std::collections::VecDeque<String>,
     latest: Option<GameSnapshot>,
+    inventory_seen: bool,
+    stash: Vec<String>,
     lane: Option<d2buddy_meta::Lane>,
     practice: practice::Practice,
     panel_focus: panel::PanelFocus,
@@ -554,6 +557,8 @@ impl GameContext {
             danger: false,
             notes: Default::default(),
             latest: None,
+            inventory_seen: false,
+            stash: Vec::new(),
             lane: None,
             practice: Default::default(),
             panel_focus: Default::default(),
@@ -731,6 +736,9 @@ impl GameContext {
             if let Some(line) = &self.growth.report {
                 return Turn::local(line.clone());
             }
+        }
+        if build::asks(text) {
+            return Turn::local(self.next_purchase(store, Instant::now()));
         }
         if let Some(reply) = self.conversation_reply(text, store) {
             return reply;
@@ -1140,6 +1148,14 @@ impl GameContext {
                     GameEvent::DraftChanged | GameEvent::Kill { .. } | GameEvent::AssistChain
                 )
                 || matches!(e, GameEvent::GameStateChanged { to, .. } if to == STATE_HERO_SELECTION)
+        });
+        self.stash.clear();
+        self.inventory_seen = payload.hero.as_ref().is_some_and(|hero| {
+            self.stash.extend(hero.items.iter()
+                .filter(|(k, _)| k.starts_with("stash"))
+                .filter_map(|(_, slot)| slot.name.as_deref())
+                .map(d2buddy_gsi::normalize_item_name));
+            hero.items.keys().any(|k| k.starts_with("slot") || k.starts_with("item"))
         });
         let previous = self.latest.replace(snap.clone());
         if !snap.all_draft_picks().is_empty() || !snap.draft_bans.is_empty() {

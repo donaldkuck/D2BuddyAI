@@ -108,7 +108,13 @@ impl Reference {
         found
     }
 
-    pub fn quote(self, text: &str, s: Option<&GameSnapshot>, store: &MetaStore) -> String {
+    pub fn quote(
+        self,
+        text: &str,
+        s: Option<&GameSnapshot>,
+        store: &MetaStore,
+        stash: &[String],
+    ) -> String {
         let item = match self {
             Self::None => return super::ASK_NAME.into(),
             Self::Several => return super::ASK_WHICH.into(),
@@ -117,12 +123,18 @@ impl Reference {
         let Some(price) = item.price(store) else {
             return format!("暂时查不到{}的完整价格。", item.title);
         };
+        let credit = s
+            .filter(|_| !has(text, "全价 整价 不算配件 不扣配件"))
+            .map_or(0, |snap| {
+                super::super::build::component_credit(item.key, snap, stash, store)
+            });
+        let needed = price - credit;
         if has(text, "只报数字 只要数字") {
             if price == 0 || !has(text, "还差 还缺 差多少 缺多少") {
                 return price.to_string();
             }
             if let Some(gold) = s.and_then(|s| s.gold).filter(|&g| g >= 0) {
-                return (price - i64::from(gold)).max(0).to_string();
+                return (needed - i64::from(gold)).max(0).to_string();
             }
         }
         if price == 0 {
@@ -131,12 +143,20 @@ impl Reference {
         let mut line = format!("{}全价{}金。", item.title, price);
         if s.is_some_and(|s| item.owned(s)) {
             line.push_str("你身上已有这件。");
+        } else if stash.iter().any(|k| k == item.key) {
+            line.push_str("储藏处已有这件。");
         } else if has(
             text,
             "还差 还缺 差多少 缺多少 买得起 够不够 够吗 能买 还要攒",
         ) {
             match s.and_then(|s| s.gold).filter(|&g| g >= 0).map(i64::from) {
                 Some(gold) if gold >= price => line.push_str("现有金币够付全价。"),
+                Some(gold) if credit > 0 && gold >= needed => {
+                    line.push_str("扣掉直接配件后，现有金币预计足够。")
+                }
+                Some(gold) if credit > 0 => {
+                    line.push_str(&format!("扣掉直接配件后，估算还差{}金。", needed - gold))
+                }
                 Some(gold) => line.push_str(&format!("不算已有配件，还差{}金。", price - gold)),
                 None => line.push_str("当前金币未知，算不了差额。"),
             }

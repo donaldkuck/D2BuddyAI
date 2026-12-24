@@ -1099,3 +1099,64 @@ fn farm_choice_distinguishes_role_and_backpack() {
     r.push(f);
     assert!(r.ctx.farm_choice(&r.store, r.at(1202)).contains("跳刀可用"));
 }
+
+#[tokio::test]
+async fn next_item_uses_confirmed_enemies_and_counts_only_loose_parts() {
+    let mut r = game();
+    let mut f = gear(1200, "slot1", "ogre_axe");
+    f.hero.as_mut().unwrap().name = Some("npc_dota_hero_axe".into());
+    f.player.as_mut().unwrap().gold = Some(2450);
+    r.push(f.clone());
+    assert!(r.ctx.next_purchase(&r.store, r.at(1200)).contains("几号位"));
+    r.ctx.watch_role("3");
+    let q = "下一件出什么？";
+    assert!(local(r.ask(q)).await.contains("闪烁匕首"));
+    f.draft =
+        Some(serde_json::json!({"team3":{"picks":["npc_dota_hero_lion","npc_dota_hero_lina"]}}));
+    r.push(f.clone());
+    let line = local(r.ask(q)).await;
+    assert!(
+        line.contains("黑皇杖") && line.contains("还差600金") && line.contains("魔法伤害"),
+        "{line}"
+    );
+    r.ctx.delivered(Some(q), &line, &r.store, r.at(1200));
+    assert!(local(r.ask("还差多少？")).await.contains("还差600金"));
+    assert_eq!(local(r.ask("黑皇杖还差多少，只报数字")).await, "600");
+    r.ctx.watch_role("5");
+    assert!(local(r.ask(q)).await.contains("微光披风"));
+    r.ctx.watch_role("3");
+    let items = &mut f.hero.as_mut().unwrap().items;
+    items.get_mut("slot1").unwrap().name = Some("item_overwhelming_blink".into());
+    items.insert(
+        "stash0".into(),
+        d2buddy_gsi::ItemSlot {
+            name: Some("item_black_king_bar".into()),
+            ..Default::default()
+        },
+    );
+    r.push(f);
+    assert!(local(r.ask(q)).await.contains("刃甲"));
+    assert!(r.ctx.next_purchase(&r.store, r.at(1208)).contains("过期"));
+}
+
+#[test]
+fn next_item_does_not_double_count_or_assume_gold() {
+    let mut r = game();
+    let mut f = gear(1200, "slot6", "broadsword");
+    f.hero.as_mut().unwrap().name = Some("npc_dota_hero_antimage".into());
+    f.player.as_mut().unwrap().gold = Some(0);
+    r.ctx.watch_role("1");
+    r.push(f.clone());
+    let price = r.store.item("broadsword").unwrap().cost.unwrap();
+    let item = r.ctx.next_purchase(&r.store, r.at(1200));
+    assert!(
+        item.contains("狂战斧") && item.contains(&format!("还差{}金", 3900 - price)),
+        "{item}"
+    );
+    f.player.as_mut().unwrap().gold = None;
+    r.push(f.clone());
+    assert!(r.ctx.next_purchase(&r.store, r.at(1200)).contains("未知"));
+    f.hero.as_mut().unwrap().items.clear();
+    r.push(f);
+    assert!(r.ctx.next_purchase(&r.store, r.at(1200)).contains("物品栏"));
+}

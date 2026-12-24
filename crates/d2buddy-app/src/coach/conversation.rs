@@ -287,6 +287,7 @@ impl Conversation {
         text: &str,
         s: Option<&GameSnapshot>,
         store: &MetaStore,
+        stash: &[String],
     ) -> Option<String> {
         let t = clean(text);
         if cancel_plan(t) {
@@ -330,7 +331,7 @@ impl Conversation {
             } else {
                 return None;
             };
-            return Some(target.quote(t, s, store));
+            return Some(target.quote(t, s, store, stash));
         }
         if prev.is_none()
             && matches!(
@@ -430,13 +431,13 @@ impl GameContext {
             if prior.expires > Instant::now() {
                 if let Some(item) = Reference::short_answer(clean(text), store) {
                     self.conversation.clarifying = true;
-                    return Some(Turn::local(item.quote(text, self.latest.as_ref(), store)));
+                    return Some(Turn::local(item.quote(text, self.latest.as_ref(), store, &self.stash)));
                 }
             }
         }
         let reply = self
             .conversation
-            .answer(text, self.latest.as_ref(), store)?;
+            .answer(text, self.latest.as_ref(), store, &self.stash)?;
         self.followup = None;
         let ask = matches!(reply.as_str(), ASK_NAME | ASK_WHICH);
         let mut turn = Turn::local(reply);

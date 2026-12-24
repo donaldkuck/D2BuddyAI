@@ -128,6 +128,9 @@ async fn next_item_price_ignores_an_explicitly_deferred_alternative() {
     ctx.process(&snapshot(105, 704), &store);
     assert!(local(ctx.question("我还差多少金币？", &store))
         .await
+        .contains("还差296金")); // 1500 - 已携带的速度之靴 500 - 704
+    assert!(local(ctx.question("按全价我还差多少金币？", &store))
+        .await
         .contains("还差796金"));
     ctx.delivered(Some(q), "第二件出奥术鞋。也可以出跳刀。", &store, now);
     assert!(local(ctx.question("那个多少钱？", &store))

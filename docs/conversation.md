@@ -29,7 +29,7 @@
 
 ## 出装计划的边界
 
-[物品名表](../data/item_names.tsv) 根据 [Valve 简中物品列表](https://www.dota2.com/datafeed/itemlist?language=schinese) 整理，加入口头简称。本地测试检查全部 191 件白名单物品和别名是否可以唯一匹配。全价来自 [meta_current.json](../data/meta_current.json)，不计算已有配件、买活预留、商店库存和运送时间。
+[物品名表](../data/item_names.tsv) 根据 [Valve 简中物品列表](https://www.dota2.com/datafeed/itemlist?language=schinese) 整理，加入口头简称。本地测试检查全部 191 件白名单物品和别名是否可以唯一匹配。全价来自 [meta_current.json](../data/meta_current.json)，差额估算会扣除主栏、背包及储藏处读到的直接配件，每件只抵扣一次。“按全价还差多少”可忽略配件。未考虑更低层级配件、买活预留、商店库存和运送时间。
 
 教练明确推荐单件装备后，程序可以在本局跟踪一个目标，最多 5 个比赛分钟。对手、队友、否定、条件和多件推荐会通过关键词保守过滤。询问后续顺序不替换当前目标。玩家可以口头取消。
 
