@@ -98,11 +98,23 @@ function evaluate(previous,current){
  const met=goal.key==="deaths"?actual<=goal.n:actual>=goal.n;
  return {met,goal,label:met?"达标":"未达标",actual};
 }
+function adaptiveTip(next,results){
+ const a=results.at(-2),b=results.at(-1);
+ if(!next||a?.met==null||b?.met==null||a.met!==b.met||
+    a.goal.key!==next.key||b.goal.key!==next.key)return null;
+ const actions={
+   five:["前五分钟先稳正补，每波先盯一只最早残血的小兵，等最后一下。","保持正补节奏，再练出手后退回安全侧。"],
+   ten:["五到十分钟，每次转场前先看最近一波安全线有没有人接。","收完安全线后，顺手看一次小地图再决定转场方向。"],
+   deaths:["先练一个动作，越过兵线前确认退路，队友接不上就停。","保持安全站位，离线前再和搭档确认谁来接线。"]
+ };
+ return (b.met?"连续两次达标。":"连续两次未达标。")+actions[next.key][Number(b.met)];
+}
 function training(games){
  const next=target(games.at(-1));
  $("goal").textContent=next?.label??"等待有效读数";
- $("why").textContent=next?.why??"缺少当前练习对应的整分钟数据。";
+
  const results=games.map((r,i)=>evaluate(games[i-1],r));
+ $("why").textContent=adaptiveTip(next,results)??next?.why??"缺少当前练习对应的整分钟数据。";
  const last=results.at(-1);
  $("result").textContent=last.label+(last.met==null?"":" · 实际 "+last.actual);
  $("result").className=last.met==null?"":last.met?"green":"amber";

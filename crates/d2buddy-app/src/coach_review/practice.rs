@@ -648,3 +648,37 @@ fn panel_focus_does_not_cross_matches_or_disconnects() {
         );
     }
 }
+
+#[test]
+fn training_reuses_two_completed_attempts_across_restart() {
+    let store = pro::store();
+    let path = std::env::temp_dir().join(format!("d2-adapt-{}.toml", std::process::id()));
+    assert!(!path.exists());
+    let start = Instant::now();
+    for (index, hits) in [15, 16, 17].into_iter().enumerate() {
+        let mut ctx = GameContext::live(None, Some(&path), coach::CoachMode::Detailed);
+        opening(&mut ctx, &store, "我打中单", start);
+        ctx.process_at(
+            &stage(300, hits, None, 90),
+            &store,
+            start + Duration::from_secs(200),
+        );
+        close(&mut ctx, &store, start + Duration::from_secs(1900));
+        assert_eq!(ctx.local_review().contains("连续两次达标"), index == 2);
+    }
+    let mut ctx = GameContext::live(None, Some(&path), coach::CoachMode::Detailed);
+    opening(&mut ctx, &store, "我打中单", start);
+    let line = ctx.training_line(&store);
+    assert!(
+        line.contains("18 个") && line.contains("连续两次达标"),
+        "{line}"
+    );
+    assert!(ctx
+        .question("下局练什么", &store)
+        .prompt
+        .user
+        .contains(&line));
+    ctx.watch_role("4");
+    assert!(!ctx.training_line(&store).contains("连续两次"));
+    std::fs::remove_file(path).unwrap();
+}

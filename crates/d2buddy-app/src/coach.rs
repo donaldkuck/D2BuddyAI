@@ -592,6 +592,17 @@ impl GameContext {
         self.panel_focus.compact(now)
     }
 
+    pub(super) fn training_line(&self, store: &MetaStore) -> String {
+        let Some(s) = self.latest.as_ref() else {return "还没收到对局数据。".into()};
+        if s.game_mode.as_deref() == Some("turbo") {return "极速模式不套用常规训练目标。".into()}
+        if s.game_state.as_deref() == Some(STATE_POST_GAME) {
+            return self.local_review().to_owned();
+        }
+        let Some(hero) = s.hero_name.as_deref() else {return "等待确认英雄。".into()};
+        let Some(lane) = self.lane else {return "先输入 1 至 5 确认本局位置。".into()};
+        self.practice.training_line(hero, lane, store.patch_version())
+    }
+
     pub(super) fn local_review(&self) -> &str {
         if self.latest.as_ref().and_then(|s| s.game_state.as_deref()) != Some(STATE_POST_GAME) {
             return "还未收到本局结算，暂时没有赛后复盘。";

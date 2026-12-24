@@ -2,6 +2,7 @@
 use super::tempo::Outcome;
 mod dashboard;
 mod progress;
+mod training;
 use d2buddy_core::GameSnapshot;
 use d2buddy_meta::{Lane, MetaStore};
 use serde::{Deserialize, Serialize};
@@ -173,27 +174,6 @@ impl Practice {
         Self::goal_for(r)
     }
 
-    fn goal_for(r: &Record) -> Option<String> {
-        let lane = r.lane;
-        let stats = r.stats.as_ref()?;
-        if lane.support() || r.drill == Drill::ProtectLife || stats.deaths.is_some_and(|n| n >= 2) {
-            return Some(format!(
-                "10 分钟阵亡不超过 {} 次",
-                (stats.deaths? - 1).max(0)
-            ));
-        }
-        let (minute, hits) = match r.drill {
-            Drill::LastHit5 => (5, stats.five?),
-            Drill::LastHit10 => (10, stats.ten?),
-            _ if stats.ten.is_some() => (10, stats.ten?),
-            _ => (5, stats.five?),
-        };
-        Some(format!(
-            "{minute} 分钟正补至少 {} 个",
-            hits.saturating_add(i32::from(r.drill != Drill::NoFlag))
-        ))
-    }
-
     pub fn reset(&mut self) {
         self.round = Round::default();
     }
@@ -265,7 +245,10 @@ impl Practice {
             return None;
         }
         // 同一节点只安排一项。跨局的个人练习优先于本局的一分钟练习。
-        if rolling && self.repeat(&self.round.hero, lane, patch).is_none() {
+        if rolling
+            && self.repeat(&self.round.hero, lane, patch).is_none()
+            && self.adaptive_tip(&self.round.hero, lane, patch).is_none()
+        {
             self.round.taught = true;
             return None;
         }
@@ -275,6 +258,9 @@ impl Practice {
     }
 
     fn choose_tip(&self, s: &GameSnapshot, lane: Lane, patch: &str, clock: i64) -> Option<String> {
+        if let Some(tip) = self.adaptive_tip(&self.round.hero, lane, patch) {
+            return Some(format!("本局个人练习 {tip}"));
+        }
         if let Some(tip) = self
             .repeat(&self.round.hero, lane, patch)
             .and_then(Drill::tip)
@@ -367,10 +353,6 @@ impl Practice {
         } else {
             Drill::NoFlag
         };
-        self.last_tip = drill.tip();
-        if let Some(tip) = drill.tip() {
-            facts.push_str(&format!(" 下一局练习建议 {tip} 不把职业补刀当及格线。"));
-        }
         let patch = store.patch_version().to_owned();
         self.records.push(Record {
             hero: r.hero,
@@ -382,6 +364,14 @@ impl Practice {
         });
         // Use only the record just finalized, never a previous match's goal.
         self.finished_goal = self.records.last().and_then(Self::goal_for);
+        self.last_tip = self
+            .records
+            .last()
+            .and_then(|record| self.adaptive_tip(&record.hero, lane, &record.patch))
+            .or_else(|| drill.tip());
+        if let Some(tip) = self.last_tip {
+            facts.push_str(&format!(" 下一局练习建议 {tip} 不把职业补刀当及格线。"));
+        }
         if self.records.len()
             > if self.path.is_some() {
                 MAX_GAMES

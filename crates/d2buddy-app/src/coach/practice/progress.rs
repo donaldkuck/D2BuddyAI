@@ -141,6 +141,12 @@ impl Practice {
             .filter_map(|r| r.stats.as_ref())
             .collect();
         if plan {
+            if self
+                .adaptive_tip(&last.hero, last.lane, &last.patch)
+                .is_some()
+            {
+                return Some(who + &self.training_line(&last.hero, last.lane, &last.patch));
+            }
             let repeated = self
                 .repeat(&last.hero, last.lane, &last.patch)
                 .and_then(|d| d.tip());
