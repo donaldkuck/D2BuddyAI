@@ -789,26 +789,15 @@ impl GameContext {
                         return Turn::local(line);
                     }
                 }
-                let farm = strategy::farm_or_group(text, self.latest.as_ref(), self.lane);
-                if farm.is_some() && !self.strategy.towers.fresh(Instant::now()) {
-                    return Turn::local("对局数据已过期，先核对队友和兵线位置。".into());
+                if strategy::asks_farm(text) {
+                    return Turn::local(self.farm_choice(store, Instant::now()));
                 }
                 if let Some(line) = self.latest.as_ref().and_then(|s| {
                     self.strategy
                         .towers
-                        .answer(text, s, Instant::now(), farm.is_some())
+                        .answer(text, s, Instant::now(), false)
                 }) {
                     return Turn::local(line);
-                }
-                if let Some(line) = farm {
-                    if let Some(advice) = self
-                        .latest
-                        .as_ref()
-                        .and_then(|s| self.growth.catch_up(s, self.lane, store))
-                    {
-                        return Turn::local(advice);
-                    }
-                    return Turn::local(line.into());
                 }
             }
             if prior.is_none() {

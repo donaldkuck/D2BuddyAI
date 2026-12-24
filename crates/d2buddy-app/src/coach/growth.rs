@@ -1,7 +1,8 @@
 //! 本局补刀检查点、装备首次携带时间和首次确认的团队压力，换局清空。
 use super::strategy;
 #[cfg(any(feature = "voice-local", test))]
-use super::{conversation::Reference, lanes};
+use super::conversation::Reference;
+use super::lanes;
 use d2buddy_core::GameSnapshot;
 use d2buddy_meta::{Lane, MetaStore};
 use std::{collections::BTreeMap, time::Instant};
@@ -52,7 +53,6 @@ impl Growth {
         }
     }
 
-    #[cfg(any(feature = "voice-local", test))]
     pub(super) fn catch_up(
         &self,
         s: &GameSnapshot,

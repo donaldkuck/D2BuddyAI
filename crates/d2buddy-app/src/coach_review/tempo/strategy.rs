@@ -1050,3 +1050,52 @@ async fn endgame_report_uses_only_observed_tower_losses() {
         "{line}"
     );
 }
+
+#[tokio::test]
+async fn farm_choice_checks_slots_readiness_and_personal_pressure() {
+    let mut r = game();
+    let mut f = gear(1200, "slot1", "black_king_bar");
+    r.push(f.clone());
+    r.ask("我打一号位");
+    let q = "刷还是跟团";
+    assert!(!local(r.ask(q)).await.contains("黑皇杖"));
+    let slot = f.hero.as_mut().unwrap().items.get_mut("slot1").unwrap();
+    slot.cooldown = Some(0);
+    slot.can_cast = Some(true);
+    r.push(f.clone());
+    assert!(local(r.ask(q)).await.contains("黑皇杖可用"));
+    f.hero
+        .as_mut()
+        .unwrap()
+        .items
+        .get_mut("slot1")
+        .unwrap()
+        .cooldown = Some(15);
+    r.push(f.clone());
+    assert!(local(r.ask(q)).await.contains("黑皇杖当前不可用"));
+    f.player.as_mut().unwrap().assists = Some(99);
+    r.push(f.clone());
+    assert!(local(r.ask(q)).await.contains("接应"));
+    f.hero.as_mut().unwrap().health_percent = Some(20);
+    r.push(f);
+    assert!(local(r.ask(q)).await.contains("补状态"));
+    assert!(r.ctx.farm_choice(&r.store, r.at(1209)).contains("过期"));
+}
+
+#[test]
+fn farm_choice_distinguishes_role_and_backpack() {
+    let mut r = game();
+    r.ctx.watch_role("1");
+    r.push(gear(1200, "slot6", "bfury"));
+    assert!(!r.ctx.farm_choice(&r.store, r.at(1200)).contains("狂战斧"));
+    r.push(gear(1201, "slot1", "bfury"));
+    assert!(r.ctx.farm_choice(&r.store, r.at(1201)).contains("狂战斧"));
+    r.ctx.watch_role("4");
+    assert!(r.ctx.farm_choice(&r.store, r.at(1201)).contains("视野"));
+    let mut f = gear(1202, "slot1", "blink");
+    let slot = f.hero.as_mut().unwrap().items.get_mut("slot1").unwrap();
+    slot.cooldown = Some(0);
+    slot.can_cast = Some(true);
+    r.push(f);
+    assert!(r.ctx.farm_choice(&r.store, r.at(1202)).contains("跳刀可用"));
+}

@@ -235,7 +235,6 @@ impl Towers {
         format!("己方{lane}{kind}掉血很快，{advice}")
     }
 
-    #[cfg(any(feature = "voice-local", test))]
     pub(in crate::coach) fn answer(
         &self,
         text: &str,

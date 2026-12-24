@@ -1,5 +1,6 @@
 //! 结合比赛时钟和可见信息安排下一波目标，不发出瞬时操作口令。
 pub(super) mod conversion;
+mod farming;
 mod next;
 pub(super) mod outlook;
 #[cfg(any(feature = "voice-local", test))]
@@ -459,19 +460,15 @@ fn farm_plan(s: &GameSnapshot, lane: Option<Lane>, store: &MetaStore, t: i64) ->
 
 /// 只回答明确的二选一。没有队友位置和交战距离，不能断言赶得上。
 #[cfg(any(feature = "voice-local", test))]
-pub(super) fn farm_or_group(
-    text: &str,
-    s: Option<&GameSnapshot>,
-    lane: Option<Lane>,
-) -> Option<&'static str> {
+pub(super) fn asks_farm(text: &str) -> bool {
     let has = |terms: &str| terms.split_whitespace().any(|w| text.contains(w));
-    if !has("刷钱 发育 补经济 打钱 收线 带线 补刀 刷野 继续刷")
-        || !has("参团 跟团 打团 抱团 跟队 集合 接团")
-        || !has("还是 或者 该不该 要不要")
-        || has("职业 高手 复盘 上一波 刚才 为什么 买什么 出装 传送 反打 撤退")
-    {
-        return None;
-    }
+    has("刷钱 发育 补经济 打钱 收线 带线 补刀 刷野 继续刷 先刷 刷还是")
+        && has("参团 跟团 打团 抱团 跟队 集合 接团")
+        && has("还是 或者 该不该 要不要")
+        && !has("职业 高手 复盘 上一波 刚才 为什么 买什么 出装 传送 反打 撤退")
+}
+
+fn farm_default(s: Option<&GameSnapshot>, lane: Option<Lane>) -> Option<&'static str> {
     let s = s.filter(|s| s.game_state.as_deref() == Some(PLAYING))?;
     Some(match (s.alive?, lane) {
         (false, _) => "复活前先问队友准备守哪座塔。复活后能赶上就去集合，已经散了再接安全线。",
@@ -504,15 +501,16 @@ fn farm_choice_respects_health_and_role() {
         ..Default::default()
     };
     let q = "现在该刷钱还是跟团";
-    assert_eq!(farm_or_group(q, Some(&s), None), None);
+    assert!(asks_farm(q));
+    assert_eq!(farm_default(Some(&s), None), None);
     s.status.health_pct = Some(80);
-    assert!(farm_or_group(q, Some(&s), Some(Lane::SafeCore))
+    assert!(farm_default(Some(&s), Some(Lane::SafeCore))
         .unwrap()
         .contains("安全线"));
-    assert!(farm_or_group(q, Some(&s), Some(Lane::OffSupport))
+    assert!(farm_default(Some(&s), Some(Lane::OffSupport))
         .unwrap()
         .contains("视野"));
-    assert!(farm_or_group("职业选手刷钱还是跟团", Some(&s), None).is_none());
+    assert!(!asks_farm("职业选手刷钱还是跟团"));
     s.status.health_pct = Some(20);
-    assert!(farm_or_group(q, Some(&s), None).unwrap().contains("补状态"));
+    assert!(farm_default(Some(&s), None).unwrap().contains("补状态"));
 }

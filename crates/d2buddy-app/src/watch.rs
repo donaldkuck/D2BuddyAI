@@ -48,7 +48,7 @@ pub(super) async fn run(args: &Args, cfg: &AppConfig, store: &MetaStore) -> Resu
         ctx.enable_dashboard(cfg.auto_dashboard);
         while commands.try_recv().is_ok() {}
         println!(
-            "[联动] 输入 1 至 5 并回车设置本局位置，输入 0 清除，输入 s 查看推送状态，h 显隐，p 换边，c 紧凑，o 调透明度。"
+            "[联动] 输入 1 至 5 并回车设置本局位置，输入 0 清除，输入 s 查看推送状态，f 查询发育还是跟团，h 显隐，p 换边，c 紧凑，o 调透明度。"
         );
         session(
             &mut commands,
@@ -84,6 +84,7 @@ async fn session(
             _=poll.tick()=>if running()==Some(false){return Ok(())},
             Some(line)=commands.recv()=>{
                 match line.trim(){
+                    "f"=>println!("教练  {}",ctx.farm_choice(store,Instant::now())),
                     "s"=>match last{
                         None=>println!("[联动] 尚未收到 GSI 推送。"),
                         Some(at)=>println!("[联动] 上一帧距今 {} 秒。",at.elapsed().as_secs()),
