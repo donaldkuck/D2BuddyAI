@@ -23,6 +23,11 @@ def verify_setup(exe, tmp):
     steam = tmp / "Steam"
     cfg = steam / "steamapps/common/dota 2 beta/game/dota/cfg"
     cfg.mkdir(parents=True)
+    account = steam / "userdata/123/config/localconfig.vdf"
+    account.parent.mkdir(parents=True)
+    keys = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps", "570"]
+    account.write_text("".join(f'"{k}"\n{{\n' for k in keys)
+                       + '"LaunchOptions" "-gamestateintegration"\n' + "}\n"*len(keys), encoding="utf-8")
     env = dict(os.environ, STEAM_PATH=str(steam), HOME=str(tmp), USERPROFILE=str(tmp))
     for key in ("ProgramFiles", "ProgramFiles(x86)"):
         env.pop(key, None)

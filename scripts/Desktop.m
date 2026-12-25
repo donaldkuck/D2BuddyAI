@@ -29,11 +29,11 @@
     title.frame = NSMakeRect(24,400,550,34);
     [window.contentView addSubview:title];
     NSTextField *help = [NSTextField wrappingLabelWithString:
-        @"首次使用请配置游戏连接。在 Steam 库中右键 Dota 2，打开「属性 → 通用」。\n在启动选项末尾用空格隔开，追加 -gamestateintegration，然后重启游戏。"];
+        @"首次使用请退出 Steam 和游戏，再点「一键配置」。\n应用会安装连接配置，并在追加启动选项前备份原文件。"];
     help.frame = NSMakeRect(24,344,555,48);
     help.font = [NSFont systemFontOfSize:14];
     [window.contentView addSubview:help];
-    NSArray *titles = @[@"配置游戏连接",@"复制启动选项",@"检查连接",@"启动教练",
+    NSArray *titles = @[@"一键配置",@"复制启动选项",@"检查连接",@"启动教练",
                         @"下一件装备",@"发育还是跟团",@"显示 / 隐藏面板",@"赛后复盘"];
     for (NSInteger i=0; i<titles.count; i++) {
         NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(click:)];
@@ -86,7 +86,7 @@
     NSTask *p = [NSTask new];
     p.executableURL = [root URLByAppendingPathComponent:@"d2buddy-ai"];
     p.currentDirectoryURL = root;
-    p.arguments = @[live ? @"--watch-dota" : tag==0 ? @"--install-gsi-cfg" : @"--check-gsi"];
+    p.arguments = @[live ? @"--watch-dota" : tag==0 ? @"--desktop-setup" : @"--check-gsi"];
     NSMutableDictionary *env = NSProcessInfo.processInfo.environment.mutableCopy;
     env[@"D2BUDDY_OVERLAY"] = [root URLByAppendingPathComponent:@"d2-overlay-mac"].path;
     env[@"D2BUDDY_DESKTOP"] = @"1";
@@ -126,7 +126,7 @@
             self->setup.enabled = self->check.enabled = self->start.enabled = YES;
             self->start.title = @"启动教练";
             [self log:live ? @"教练已停止。\n" : p.terminationStatus==0 ? @"操作完成。\n" :
-                @"请确认 Steam 已安装 Dota 2，并检查游戏目录写入权限。\n"];
+                @"如需手动设置，复制启动选项并追加到 Steam → Dota 2 → 属性 → 通用。\n"];
         });
     });
 }

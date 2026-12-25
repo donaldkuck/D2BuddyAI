@@ -132,6 +132,21 @@ mod tests {
 }
 
 pub(super) fn dota_running() -> Option<bool> {
+    running(&["dota2", "dota2_osx", "dota2.exe"])
+}
+
+pub(super) fn steam_idle() -> bool {
+    running(&[
+        "steam",
+        "steam_osx",
+        "steam.exe",
+        "dota2",
+        "dota2_osx",
+        "dota2.exe",
+    ]) == Some(false)
+}
+
+fn running(names: &[&str]) -> Option<bool> {
     let process = if cfg!(windows) {
         let mut tasklist = Command::new("tasklist");
         #[cfg(windows)]
@@ -143,11 +158,17 @@ pub(super) fn dota_running() -> Option<bool> {
     } else {
         Command::new("ps").args(["-A", "-o", "comm="]).output()
     };
-    process.ok().filter(|p| p.status.success()).map(|p| {
-        String::from_utf8_lossy(&p.stdout).lines().any(|line| {
-            let name = line.trim().rsplit('/').next().unwrap_or_default();
-            matches!(name, "dota2" | "dota2_osx" | "dota2.exe")
-                || line.starts_with("\"dota2.exe\",")
+    process
+        .ok()
+        .filter(|p| p.status.success() && !p.stdout.is_empty())
+        .map(|p| {
+            String::from_utf8_lossy(&p.stdout).lines().any(|line| {
+                let name = if cfg!(windows) {
+                    line.split('"').nth(1).unwrap_or_default()
+                } else {
+                    line.trim().rsplit('/').next().unwrap_or_default()
+                };
+                names.iter().any(|n| name.eq_ignore_ascii_case(n))
+            })
         })
-    })
 }

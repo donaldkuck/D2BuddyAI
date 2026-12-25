@@ -152,6 +152,7 @@ struct Args {
     check_gsi: bool,
     print_gsi_cfg: bool,
     install_gsi_cfg: bool,
+    desktop_setup: bool,
     verbose_snapshots: bool,
     config: Option<PathBuf>,
     meta: Option<PathBuf>,
@@ -202,6 +203,7 @@ fn parse_args() -> Result<Args> {
             "--watch-dota" => args.watch_dota = true,
             "--check-gsi" => args.check_gsi = true,
             "--print-gsi-cfg" => args.print_gsi_cfg = true,
+            "--desktop-setup" => { args.install_gsi_cfg = true; args.desktop_setup = true; }
             "--install-gsi-cfg" => args.install_gsi_cfg = true,
             "--verbose-snapshots" => args.verbose_snapshots = true,
             "--config" => {
@@ -1439,6 +1441,7 @@ const FRAME_POSTGAME: &str = r#"{
 }"#;
 
 mod gsi_check;
+mod steam_setup;
 mod watch;
 
 #[tokio::main(flavor = "multi_thread")]
@@ -1465,6 +1468,10 @@ async fn main() -> Result<()> {
             .find(|p| p.ancestors().nth(2).is_some_and(Path::is_dir))
             .context("未找到 Dota 2 的 game/dota/cfg，请用 --print-gsi-cfg 手动安装")?;
         d2buddy_gsi::write_cfg(chosen, port)?;
+        if args.desktop_setup {
+            println!("游戏连接配置已安装。");
+            return steam_setup::configure();
+        }
         println!("[gsi] cfg written to {}", chosen.display());
         println!("在 Steam 的 Dota 2 启动选项添加 -gamestateintegration 并重启游戏，状态将推送到 http://127.0.0.1:{port}/");
         return Ok(());

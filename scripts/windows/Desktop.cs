@@ -27,8 +27,8 @@ class Desktop : Form {
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         Controls.Add(new Label {Left=20,Top=18,Width=575,Height=85,
-            Text="首次使用请配置游戏连接。在 Steam 库中右键 Dota 2，打开「属性 → 通用」。\r\n在启动选项末尾用空格隔开，追加 -gamestateintegration，然后重启游戏。\r\n日常只需点击「启动教练」。关闭此窗口会停止教练。"});
-        setup = AddButton("配置游戏连接",0,104,delegate {Run("--install-gsi-cfg");});
+            Text="首次使用请退出 Steam 和游戏，再点「一键配置」。\r\n应用会安装连接配置，并在追加启动选项前备份原文件。\r\n日常只需点击「启动教练」。关闭窗口会停止教练。"});
+        setup = AddButton("一键配置",0,104,delegate {Run("--desktop-setup");});
         AddButton("复制启动选项",1,104,delegate {
             try { Clipboard.SetText("-gamestateintegration"); Write("已复制，请保留原有启动选项。"); }
             catch (System.Runtime.InteropServices.ExternalException) { Write("剪贴板忙，请重试。"); }
@@ -82,7 +82,7 @@ class Desktop : Form {
         p.OutputDataReceived+=receive;
         p.ErrorDataReceived+=receive;
         p.Exited+=delegate {
-            Write(live ? "教练已停止。" : p.ExitCode==0 ? "操作完成。" : "请确认 Steam 已安装 Dota 2，并检查游戏目录写入权限。");
+            Write(live ? "教练已停止。" : p.ExitCode==0 ? "操作完成。" : "如需手动设置，复制启动选项并追加到 Steam → Dota 2 → 属性 → 通用。");
             worker=null;
             live=false;
             setup.Enabled=check.Enabled=start.Enabled=true;
