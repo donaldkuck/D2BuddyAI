@@ -133,9 +133,13 @@ mod tests {
 
 pub(super) fn dota_running() -> Option<bool> {
     let process = if cfg!(windows) {
-        Command::new("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .output()
+        let mut tasklist = Command::new("tasklist");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            tasklist.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        tasklist.args(["/FO", "CSV", "/NH"]).output()
     } else {
         Command::new("ps").args(["-A", "-o", "comm="]).output()
     };

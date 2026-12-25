@@ -620,3 +620,61 @@ fn new_match_and_elapsed_game_time_cancel_an_active_alert() {
         assert!(r.queue.deadline().is_none() && r.take(702).is_none());
     }
 }
+
+#[test]
+fn kill_does_not_replace_or_follow_a_valid_danger_warning() {
+    for started in [true, false] {
+        let mut r = Replay::new();
+        r.push(point(100, 1, 0, 52));
+        r.push(point(101, 1, 0, 11));
+        if started {
+            assert!(r.take(101).unwrap().focus.is_none());
+        }
+        let mut kill = point(102, 1, 0, 11);
+        kill.player.as_mut().unwrap().kills = Some(1);
+        assert!(!r.push(kill));
+        if !started {
+            assert!(r.take(102).unwrap().focus.is_none());
+        }
+        r.finish(103);
+        assert!(r.take(103).is_none());
+    }
+}
+
+#[test]
+fn combat_cancels_pending_and_active_level_advice_above_half_health() {
+    for started in [true, false] {
+        let mut r = Replay::new();
+        r.push(point(100, 1, 0, 100));
+        let mut level = point(101, 1, 0, 100);
+        level.hero.as_mut().unwrap().level = Some(6);
+        r.push(level.clone());
+        if started {
+            assert_eq!(r.take(101).unwrap().focus, Some(d2buddy_vision::Focus::Hud));
+        }
+        level.map.as_mut().unwrap().clock_time = Some(102);
+        level.hero.as_mut().unwrap().health_percent = Some(78);
+        assert_eq!(r.push(level), started);
+        assert!(r.take(102).is_none());
+    }
+}
+
+#[test]
+fn assist_cancels_new_item_advice_even_at_full_health() {
+    let mut r = Replay::new();
+    r.push(point(100, 1, 0, 100));
+    let mut item = point(101, 1, 0, 100);
+    item.hero.as_mut().unwrap().items.insert(
+        "slot4".into(),
+        d2buddy_gsi::ItemSlot {
+            name: Some("item_black_king_bar".into()),
+            ..Default::default()
+        },
+    );
+    r.push(item.clone());
+    assert!(r.take(101).is_some());
+    item.map.as_mut().unwrap().clock_time = Some(102);
+    item.player.as_mut().unwrap().assists = Some(1);
+    assert!(r.push(item));
+    assert!(r.take(102).is_none());
+}

@@ -36,6 +36,11 @@ def load_games(path):
             raise ValueError(f"第 {number} 条记录的补刀或阵亡次数无效")
         if any(type(t) is not int or not 0 <= t <= 900 for t in items.values()):
             raise ValueError(f"第 {number} 条记录的装备时间无效")
+        for flag in ("bkb_ready_at_death", "wand_ready_at_death"):
+            if type(stats.get(flag, False)) is not bool:
+                raise ValueError(f"第 {number} 条记录的装备可用标记无效")
+            if stats.get(flag):
+                counts[flag] = True
         key = game["hero"]
         rows.append(dict(number=number, patch=game["patch"], lane=LANES[game["lane"]],
                          hero=heroes.get(key, {}).get("zh", key), drill=DRILLS[game["drill"]],

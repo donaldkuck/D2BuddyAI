@@ -23,6 +23,8 @@ impl Practice {
             if let Some(stats)=&r.stats{
                 let fields=json!(stats);
                 for key in ["five","ten","deaths"]{row[key]=fields[key].clone();}
+                if stats.bkb_ready_at_death { row["bkb_ready_at_death"]=json!(true); }
+                if stats.wand_ready_at_death { row["wand_ready_at_death"]=json!(true); }
                 for (name,at) in &stats.items{
                     let title=names.get(name.as_str()).copied().unwrap_or(name);
                     row["items"][title]=json!(at);

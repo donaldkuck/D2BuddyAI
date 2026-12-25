@@ -5,7 +5,10 @@ use super::lanes;
 use super::strategy;
 use d2buddy_core::GameSnapshot;
 use d2buddy_meta::{Lane, MetaStore};
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Instant,
+};
 
 #[derive(Default)]
 pub(super) struct Growth {
@@ -14,6 +17,8 @@ pub(super) struct Growth {
     pressure: Option<String>,
     pub(super) report: Option<String>,
     pub(super) recap: Option<Recap>,
+    health: VecDeque<(i64, i32)>,
+    death_review: Option<String>,
     ten_deaths: Option<i32>,
     checkpoints: [Option<(i32, Option<Lane>)>; 2],
     first: BTreeMap<String, i64>,
@@ -31,18 +36,115 @@ fn time(t: i64) -> String {
     format!("{}分{}秒", t / 60, t % 60)
 }
 
+#[derive(Default)]
+pub(super) struct ReadyAtDeath {
+    pub bkb: bool,
+    pub charges: bool,
+}
+
+// 只描述最后一帧的观测值。冷却结束不能证明有机会使用，冷却中也不能推断使用时机。
+fn defense_readings(s: &GameSnapshot, ready: &mut ReadyAtDeath) -> String {
+    let mut readings = Vec::new();
+    for (key, title) in [
+        ("black_king_bar", "黑皇杖"),
+        ("magic_wand", "魔杖"),
+        ("magic_stick", "魔棒"),
+    ] {
+        let Some(slot) = s
+            .status
+            .active_slots
+            .iter()
+            .find(|slot| slot.name.as_deref() == Some(key))
+        else {
+            continue;
+        };
+        match slot.cooldown {
+            Some(cd) if cd > 0 => readings.push(format!("{title}冷却还剩{cd}秒")),
+            Some(0) if key == "black_king_bar" && slot.can_cast == Some(true) => {
+                ready.bkb = true;
+                readings.push(format!("{title}显示可用"));
+            }
+            Some(0) if key != "black_king_bar" => match slot.charges {
+                Some(0) => readings.push(format!("{title}没有充能")),
+                Some(n) if n > 0 && slot.can_cast == Some(true) => {
+                    ready.charges = true;
+                    readings.push(format!("{title}有{n}点充能，显示可用"));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    readings.join("，")
+}
+
 impl Growth {
-    pub(super) fn observe(&mut self, s: &GameSnapshot, lane: Option<Lane>, now: Instant) {
+    fn observe_health(
+        &mut self,
+        s: &GameSnapshot,
+        previous: Option<&GameSnapshot>,
+        t: i64,
+        now: Instant,
+    ) -> ReadyAtDeath {
+        let mut ready = ReadyAtDeath::default();
+        if self
+            .received
+            .is_none_or(|last| now.duration_since(last).as_secs() >= 3)
+            || self.health.back().is_some_and(|&(at, _)| t - at > 2)
+        {
+            self.health.clear();
+        }
+        self.health.retain(|&(at, _)| t - at <= 3);
+        if s.alive == Some(false) {
+            // 只比较存活时的读数，阵亡帧的零血量不能说明掉血速度。
+            if let (Some(&(start, before)), Some(&(end, after))) =
+                (self.health.front(), self.health.back())
+            {
+                if start < end && before - after >= 20 {
+                    let gear = previous
+                        .filter(|p| {
+                            p.alive == Some(true) && p.clock_time == Some(end) && t - end <= 1
+                        })
+                        .map(|p| defense_readings(p, &mut ready))
+                        .filter(|line| !line.is_empty())
+                        .map(|line| format!("{}时，{line}。", time(end)))
+                        .unwrap_or_default();
+                    self.death_review = Some(format!(
+                        "{}观察到阵亡。{}至{}，血量从{before}%降到{after}%。{gear}这些读数无法确认死因，建议回看当时有没有撤退路线",
+                        time(t), time(start), time(end)
+                    ));
+                }
+            }
+        }
+        if let (Some(true), Some(hp @ 1..=100)) = (s.alive, s.status.health_pct) {
+            if self.health.back().is_some_and(|&(at, _)| at == t) {
+                self.health.pop_back();
+            }
+            self.health.push_back((t, hp));
+        } else {
+            self.health.clear();
+        }
+        ready
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        s: &GameSnapshot,
+        previous: Option<&GameSnapshot>,
+        lane: Option<Lane>,
+        now: Instant,
+    ) -> ReadyAtDeath {
         let Some(t) = s.clock_time.filter(|&t| {
             t >= 0
                 && s.hero_name.is_some()
                 && s.game_state.as_deref() == Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS")
         }) else {
             self.received = None;
-            return;
+            return ReadyAtDeath::default();
         };
         self.hero.clone_from(&s.hero_name);
         self.turbo |= s.game_mode.as_deref() == Some("turbo");
+        let ready = self.observe_health(s, previous, t, now);
         self.received = Some(now);
         if t == 600 {
             if let Some(n) = s.deaths.filter(|&n| n >= 0) {
@@ -64,6 +166,7 @@ impl Growth {
                 self.first.insert(name.clone(), t);
             }
         }
+        ready
     }
 
     pub(super) fn catch_up(
@@ -272,6 +375,7 @@ impl Growth {
         tip: Option<&str>,
         exercise: Option<&str>,
         goal: Option<&str>,
+        pattern: Option<&str>,
     ) {
         if self.report.is_some() {
             return;
@@ -285,6 +389,12 @@ impl Growth {
         let (mut facts, _) = self.farm_facts(profile, lane);
         if let Some(n) = self.ten_deaths {
             facts.push(format!("前10分钟阵亡{n}次"));
+        }
+        if let Some(review) = &self.death_review {
+            facts.push(review.clone());
+        }
+        if let Some(pattern) = pattern {
+            facts.push(pattern.to_owned());
         }
         // The panel has three lines. Leave benchmarks and gear details in the full report.
         let mut summary = Vec::new();

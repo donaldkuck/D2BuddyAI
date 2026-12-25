@@ -85,6 +85,7 @@ struct Round {
 #[derive(Debug, Default)]
 pub(super) struct Practice {
     round: Round,
+    pub(super) death_pattern: Option<String>,
     last_tip: Option<&'static str>,
     pub(super) finished_goal: Option<String>,
     records: Vec<Record>,
@@ -178,7 +179,13 @@ impl Practice {
         self.round = Round::default();
     }
 
-    pub fn observe(&mut self, s: &GameSnapshot, lane: Option<Lane>, died: bool) {
+    pub fn observe(
+        &mut self,
+        s: &GameSnapshot,
+        lane: Option<Lane>,
+        died: bool,
+        ready: super::growth::ReadyAtDeath,
+    ) {
         if s.game_state.as_deref() != Some("DOTA_GAMERULES_STATE_GAME_IN_PROGRESS") {
             return;
         }
@@ -198,6 +205,8 @@ impl Practice {
             };
         }
         self.round.stats.observe(s, clock);
+        self.round.stats.bkb_ready_at_death |= ready.bkb;
+        self.round.stats.wand_ready_at_death |= ready.charges;
         if died && (0..600).contains(&clock) {
             self.round.deaths = self.round.deaths.saturating_add(1);
             self.round.two = None;
@@ -292,12 +301,48 @@ impl Practice {
         ))
     }
 
+    fn repeated_defense(&self) -> Option<(String, &'static str)> {
+        let current = self.records.last()?;
+        let stats = current.stats.as_ref()?;
+        let mut counts = [0; 2];
+        for record in self
+            .records
+            .iter()
+            .rev()
+            .filter(|r| {
+                r.hero == current.hero && r.lane == current.lane && r.patch == current.patch
+            })
+            .take(5)
+        {
+            if let Some(s) = &record.stats {
+                counts[0] += usize::from(s.bkb_ready_at_death);
+                counts[1] += usize::from(s.wand_ready_at_death);
+            }
+        }
+        let (n, item, tip) = if stats.bkb_ready_at_death && counts[0] >= 2 {
+            (counts[0], "黑皇杖", "进场前先想好要用黑皇杖防哪个技能。")
+        } else if stats.wand_ready_at_death && counts[1] >= 2 {
+            (
+                counts[1],
+                "魔棒或魔杖",
+                "接战前先看魔棒或魔杖的充能和冷却。",
+            )
+        } else {
+            return None;
+        };
+        Some((
+            format!("近期同英雄同位置有{n}局在阵亡前看到{item}显示可用，不能据此判断漏用"),
+            tip,
+        ))
+    }
+
     /// 结算只处理实际观测过的节点，不能从最终补刀或死亡次数倒推对线情况。
     pub fn finished_tip(&self) -> Option<&'static str> {
         self.last_tip
     }
 
     pub fn finish(&mut self, store: &MetaStore, outcome: Option<Outcome>) -> Option<String> {
+        self.death_pattern = None;
         self.last_tip = None;
         self.finished_goal = None;
         let mut r = std::mem::take(&mut self.round);
@@ -364,11 +409,16 @@ impl Practice {
         });
         // Use only the record just finalized, never a previous match's goal.
         self.finished_goal = self.records.last().and_then(Self::goal_for);
+        let defense_tip = self.repeated_defense().map(|(fact, tip)| {
+            self.death_pattern = Some(fact);
+            tip
+        });
         self.last_tip = self
             .records
             .last()
             .and_then(|record| self.adaptive_tip(&record.hero, lane, &record.patch))
-            .or_else(|| drill.tip());
+            .or_else(|| drill.tip())
+            .or(defense_tip);
         if let Some(tip) = self.last_tip {
             facts.push_str(&format!(" 下一局练习建议 {tip} 不把职业补刀当及格线。"));
         }

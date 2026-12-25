@@ -682,3 +682,77 @@ fn training_reuses_two_completed_attempts_across_restart() {
     assert!(!ctx.training_line(&store).contains("连续两次"));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn death_patterns_count_games_not_deaths_and_survive_restart() {
+    let store = pro::store();
+    let path = std::env::temp_dir().join(format!("d2-defense-{}.toml", std::process::id()));
+    assert!(!path.exists());
+    for (role, key, expected) in [
+        ("我打五号位", "black_king_bar", ""),
+        ("我打中单", "black_king_bar", ""),
+        ("我打五号位", "magic_stick", ""),
+        ("我打五号位", "black_king_bar", "黑皇杖"),
+        ("我打五号位", "magic_wand", "魔棒或魔杖"),
+        ("我打五号位", "boots", ""),
+        ("我打五号位", "boots", ""),
+        ("我打五号位", "boots", ""),
+        ("我打五号位", "black_king_bar", ""),
+    ] {
+        let mut ctx = GameContext::live(None, Some(&path), coach::CoachMode::Detailed);
+        let now = Instant::now();
+        opening(&mut ctx, &store, role, now);
+        // 无命中局也保留十分钟检查点，让旧命中滑出最近五条记录。
+        if key == "boots" {
+            ctx.process_at(
+                &stage(600, 35, None, 90),
+                &store,
+                now + Duration::from_secs(600),
+            );
+        }
+        for start in [700, 800] {
+            for (offset, hp) in [(0, 90), (1, 40), (2, 0)] {
+                let t = start + offset;
+                let mut f = stage(t, 40, None, hp);
+                let hero = f.hero.as_mut().unwrap();
+                hero.alive = Some(hp > 0);
+                hero.items.insert(
+                    "slot1".into(),
+                    d2buddy_gsi::ItemSlot {
+                        name: Some(format!("item_{key}")),
+                        charges: Some(7),
+                        cooldown: Some(0),
+                        can_cast: Some(true),
+                        ..Default::default()
+                    },
+                );
+                ctx.process_at(&f, &store, now + Duration::from_secs(t as u64));
+            }
+        }
+        close(&mut ctx, &store, now + Duration::from_secs(2100));
+        let line = ctx.local_review();
+        assert_eq!(
+            line.contains("近期同英雄同位置"),
+            !expected.is_empty(),
+            "{line}"
+        );
+        if !expected.is_empty() {
+            assert!(
+                line.contains(&format!("有2局在阵亡前看到{expected}")),
+                "{line}"
+            );
+            assert!(
+                line.contains(if key == "magic_wand" {
+                    "接战前先看"
+                } else {
+                    "进场前先想好"
+                }),
+                "{line}"
+            );
+        }
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(saved.contains("bkb_ready_at_death = true"));
+    assert!(!saved.contains("charges") && !saved.contains("health"));
+}

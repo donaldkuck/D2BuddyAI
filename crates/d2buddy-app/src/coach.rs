@@ -39,6 +39,7 @@ pub(super) enum CoachMode {
 #[derive(Debug)]
 enum Reply {
     Model,
+    LevelOrItem,
     Plan(strategy::Plan),
     LaneLesson,
     Fight(tactics::FightCall),
@@ -162,7 +163,7 @@ impl Turn {
                 };
                 line.clone()
             }
-            Reply::Model | Reply::LaneLesson => {
+            Reply::Model | Reply::LevelOrItem | Reply::LaneLesson => {
                 return llm.complete_chat_stream(&self.prompt, tx).await
             }
             Reply::Fight(call) => call.advice(),
@@ -1151,9 +1152,9 @@ impl GameContext {
             self.strategy.scores.observe(&snap, t, now);
         }
         self.strategy.towers.observe(payload, &snap, now);
-        self.growth.observe(&snap, self.lane, now);
+        let ready = self.growth.observe(&snap, self.latest.as_ref(), self.lane, now);
         self.growth.track_pressure(&snap, &self.strategy);
-        self.practice.observe(&snap, self.lane, died);
+        self.practice.observe(&snap, self.lane, died, ready);
         self.panel_focus.observe(&snap, now);
         let danger = self.tempo.observe(&snap, self.lane, died);
         #[cfg(any(feature = "voice-local", test))]
@@ -1324,6 +1325,7 @@ impl GameContext {
                 self.practice.finished_tip(),
                 self.tempo.review(),
                 self.practice.finished_goal.as_deref(),
+                self.practice.death_pattern.as_deref(),
             );
             facts
         } else {
@@ -1416,7 +1418,13 @@ impl GameContext {
                 } else {
                     focus.map(|_| desc)
                 };
-                Turn { prompt, focus, topic, live_decision: false, reply: Reply::Model }
+                let reply = match event {
+                    GameEvent::HeroLevelUp { .. } | GameEvent::ItemAcquired { .. } => {
+                        Reply::LevelOrItem
+                    }
+                    _ => Reply::Model,
+                };
+                Turn { prompt, focus, topic, live_decision: false, reply }
             })
             .collect()
     }

@@ -9,7 +9,12 @@ use tokio::{net::TcpListener, sync::mpsc, time};
 pub(super) async fn run(args: &Args, cfg: &AppConfig, store: &MetaStore) -> Result<()> {
     let port = args.port.unwrap_or(cfg.gsi_port);
     anyhow::ensure!(port > 0, "联动需要固定的 GSI 端口");
-    println!("[联动] 等待 Dota 2。仅本地文字，Ctrl+C 停止。");
+    let desktop = std::env::var_os("D2BUDDY_DESKTOP").is_some();
+    if desktop {
+        println!("等待 Dota 2。关闭窗口即可停止教练。");
+    } else {
+        println!("[联动] 等待 Dota 2。仅本地文字，Ctrl+C 停止。");
+    }
     let mut poll = time::interval(Duration::from_secs(3));
     poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let (input, mut commands) = mpsc::channel(8);
@@ -47,9 +52,11 @@ pub(super) async fn run(args: &Args, cfg: &AppConfig, store: &MetaStore) -> Resu
         );
         ctx.enable_dashboard(cfg.auto_dashboard);
         while commands.try_recv().is_ok() {}
-        println!(
+        if !desktop {
+            println!(
             "[联动] 输入 1 至 5 并回车设置本局位置，输入 0 清除，输入 s 查看推送状态，f 查询发育还是跟团，i 推荐下一件装备，d 检查反隐，r 重看赛后复盘，t 查看个人训练，h 显隐，p 换边，c 紧凑，o 调透明度。"
         );
+        }
         session(
             &mut commands,
             listener,

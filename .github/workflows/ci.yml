@@ -70,6 +70,19 @@ jobs:
           path: target/windows-portable/
           if-no-files-found: error
 
+      - name: Package macOS desktop
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --release -p d2buddy-app
+          python3 scripts/package_macos.py
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: D2Buddy-macOS
+          path: target/D2Buddy-macOS.zip
+          if-no-files-found: error
+
       - name: Build release binary with voice, vision and replays
         run: cargo build --release -p d2buddy-app --features voice-local,voice-vision,replay
 

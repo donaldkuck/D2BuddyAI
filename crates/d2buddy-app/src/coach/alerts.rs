@@ -19,6 +19,7 @@ enum Kind {
     },
     Fight(Option<i32>),
     Teaching,
+    LevelOrItem,
     Normal,
     Review,
 }
@@ -61,6 +62,7 @@ impl Ticket {
             }
             Reply::Fight(_) => (Kind::Fight(s.status.health_pct), 7),
             Reply::Guidance(_) | Reply::LaneLesson => (Kind::Teaching, 12),
+            Reply::LevelOrItem => (Kind::LevelOrItem, 15),
             Reply::Counter(_) => (Kind::Teaching, 10),
             #[cfg(any(feature = "voice-local", test))]
             Reply::Budget(_) => (Kind::Teaching, 10),
@@ -127,6 +129,8 @@ impl Ticket {
             }
             // 识图期间又掉了一截血，不能按旧画面继续劝玩家留下或点塔。
             Kind::Fight(Some(before)) => s.status.health_pct.is_some_and(|hp| before - hp < 10),
+            // 升级和新装备可以等交战结束后再由玩家追问，极速模式也适用。
+            Kind::LevelOrItem => ctx.tempo.safe_to_plan(s),
             Kind::Teaching => {
                 #[cfg(any(feature = "voice-local", test))]
                 if self

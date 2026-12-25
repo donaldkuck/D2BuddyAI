@@ -12,6 +12,10 @@ pub(super) struct Stats {
     pub(super) five: Option<i32>,
     pub(super) ten: Option<i32>,
     pub(super) deaths: Option<i32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) bkb_ready_at_death: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) wand_ready_at_death: bool,
     #[serde(skip)]
     previous: Option<i64>,
     #[serde(skip)]
@@ -33,7 +37,11 @@ impl Stats {
     }
 
     pub(super) fn has_data(&self) -> bool {
-        self.deaths.is_some() || self.five.is_some() || self.ten.is_some()
+        self.deaths.is_some()
+            || self.five.is_some()
+            || self.ten.is_some()
+            || self.bkb_ready_at_death
+            || self.wand_ready_at_death
     }
 
     pub(super) fn observe(&mut self, s: &GameSnapshot, t: i64) {

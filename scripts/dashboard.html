@@ -33,6 +33,12 @@ section,.card{border-radius:14px;background:#151f2a;border:1px solid #263746;pad
 </section>
 <div id="metrics"></div>
 <section><div class="row"><h2 id="title"></h2><small id="range"></small></div><div id="chart"></div><p id="tip"></p></section>
+<section>
+<div class="row"><h2>阵亡前的保命装备</h2><small id="defenseRange"></small></div>
+<p id="defenseSummary"></p>
+<b id="defenseTip"></b>
+<p>只统计阵亡前最后一秒内显示可用的装备，每类每局最多计一次。显示可用不代表有机会使用。空缺表示没有相关记录，不能据此判断进步。</p>
+</section>
 <section><div class="row"><h2>逐局记录</h2><small>最新在前 · 空缺用 — 表示</small></div><div class="scroll" id="table"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div></section>
 </div>
 <footer>仅供本机查看 · 以档案记录顺序排列 · 装备时间为首次观测到携带的时间，不能推断购买时间。</footer>
@@ -42,6 +48,7 @@ const historyRows=/*HISTORY*/[];
 const $=id=>document.getElementById(id);
 const example=Array.from({length:18},(_,i)=>({
  number:i+1,patch:"示例版",hero:i%3===0?"敌法师":"大地之灵",lane:i%3===0?"一号位":i%5===0?"四号位":"中单",
+ bkb_ready_at_death:[13,17].includes(i),wand_ready_at_death:[14,17].includes(i),
  five:12+i%7+i,ten:i===11?null:26+i+(i*3)%11,deaths:[3,2,1,2,0][i%5],
  items:i%3===0?{"动力鞋":440-i*6}:{"魔瓶":150-i*4,"魔棒":330-i*3},
  drill:i%4===1?"注意退路":"转场前接线"
@@ -123,7 +130,25 @@ function training(games){
   "累计达标 "+counted.filter(x=>x.met).length+" / "+counted.length+" 局，缺失不计。":"暂无可评估对局。");
  return results;
 }
+const defenses=[
+ ["bkb_ready_at_death","黑皇杖","进场前先想好要防哪个技能。"],
+ ["wand_ready_at_death","魔棒或魔杖","接战前先确认充能和冷却。"]
+];
+function defenseReview(games){
+ const recent=games.slice(-5);
+ $("defenseRange").textContent="当前分组 · 最近 "+recent.length+" 条记录";
+ const summary=[];
+ let tip="";
+ for(const [key,title,action] of defenses){
+   const count=recent.filter(r=>r[key]===true).length;
+   if(count)summary.push(title+" · "+count+" 局");
+   if(!tip && count>=2 && recent.at(-1)[key]===true)tip="本局再次观察到"+title+"显示可用。"+action;
+ }
+ $("defenseSummary").textContent=summary.join("　/　")||"暂无阵亡前装备可用记录";
+ $("defenseTip").textContent=tip;
+}
 function render(games){
+ defenseReview(games);
  const results=training(games);
  const keys={five:"5 分钟正补",ten:"10 分钟正补",deaths:"10 分钟阵亡",item:$("item").disabled?"装备时间":$("item").value+" · 首次携带"};
  const value=(r,k)=>k==="item"?r.items[$("item").value]:r[k];
@@ -148,12 +173,13 @@ function render(games){
  });
  $("tip").textContent=!vals.some(Number.isFinite)?"这段记录没有可用读数，旧档案不会补零。":metric==="item"?"只比较前 15 分钟内连续观测到的同一件装备。":metric==="deaths"?"取第 10 分钟记分板累计阵亡次数。":"取整分钟的正补数。辅助位请结合分工看待补刀变化。";
  $("head").replaceChildren();$("body").replaceChildren();
- for(const name of ["档案序号",...Object.values(keys),"练习方向","目标结果"])add($("head"),"th",name);
+ for(const name of ["档案序号",...Object.values(keys),"练习方向","目标结果","阵亡前显示可用"])add($("head"),"th",name);
  for(let i=games.length-1;i>=0;i--){
  const r=games[i];
  const tr=add($("body"),"tr","");add(tr,"td","#"+r.number);
  for(const k of Object.keys(keys))add(tr,"td",fmt(value(r,k),k));add(tr,"td",r.drill);
  const cell=add(tr,"td",results[i].label);
+ add(tr,"td",defenses.filter(([key])=>r[key]===true).map(([,title])=>title).join("、")||"—");
  cell.title=results[i].goal?.label??"无可对照目标";
  cell.className=results[i].met==null?"":results[i].met?"green":"amber";
  }

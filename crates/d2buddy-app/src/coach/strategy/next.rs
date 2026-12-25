@@ -242,6 +242,21 @@ impl Strategy {
             return;
         };
         self.next.pending = None;
+        // 只有送达的集合建议才压掉后续通用提示。专属装备提示仍按自己的冷却判断。
+        if matches!(
+            kind,
+            PlanKind::CoreRally
+                | PlanKind::Equipment(
+                    Gear::Bkb
+                        | Gear::Blink
+                        | Gear::Greaves
+                        | Gear::Pipe
+                        | Gear::Desolator
+                        | Gear::Aegis
+                )
+        ) {
+            self.last_rally = Some(t);
+        }
         let end = match kind {
             PlanKind::Objective(at) => at,
             PlanKind::Equipment(_) => {

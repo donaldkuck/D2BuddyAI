@@ -1415,3 +1415,140 @@ fn support_review_uses_deaths_without_core_benchmark() {
         "{line}"
     );
 }
+
+#[tokio::test]
+async fn generic_rally_respects_completed_advice_and_exact_window() {
+    for (first, elapsed, cancelled, expect) in [
+        ("black_king_bar", 119, false, false),
+        ("skadi", 119, false, false),
+        ("skadi", 120, false, true),
+        ("skadi", 60, true, true),
+        ("bfury", 60, false, true),
+    ] {
+        let mut r = game();
+        let frame = |t, key| {
+            let mut f = gear(t, "slot1", key);
+            f.hero.as_mut().unwrap().name = Some("npc_dota_hero_medusa".into());
+            f
+        };
+        r.push(frame(1000, "boots"));
+        let mut delivered = None;
+        for t in 1001..=1020 {
+            r.push(frame(t, first));
+            if let Some(turn) = r.take(t) {
+                assert!(!local(turn).await.is_empty());
+                if cancelled {
+                    r.queue.cancel();
+                }
+                r.finish(t);
+                delivered = Some(t);
+                break;
+            }
+        }
+        let start = delivered.expect(first);
+        for t in start + 1..start + elapsed {
+            r.push(frame(t, first));
+        }
+        let end = start + elapsed;
+        let mut f = frame(end, first);
+        let extra = gear(end, "slot4", "butterfly");
+        f.hero.as_mut().unwrap().items.insert(
+            "slot4".into(),
+            extra.hero.unwrap().items.remove("slot4").unwrap(),
+        );
+        r.push(f);
+        let next = r.take(end);
+        assert_eq!(next.is_some(), expect, "{first} {elapsed} {cancelled}");
+        if let Some(turn) = next {
+            assert!(local(turn).await.contains("关键装到手"));
+        }
+    }
+}
+
+#[test]
+fn death_review_uses_only_recent_living_samples() {
+    for (start, hp, gap, expected) in [
+        (700, Some(80), 0, true),
+        (699, Some(80), 0, false),
+        (700, None, 0, false),
+        (700, Some(79), 0, false),
+        (700, Some(80), 5, false),
+    ] {
+        let mut r = game();
+        let mut first = point(start, 20, 0, 80);
+        first.hero.as_mut().unwrap().health_percent = hp;
+        r.push(first);
+        r.push(point(702, 20, 0, 60));
+        let mut dead = point(703, 20, 0, 0);
+        dead.hero.as_mut().unwrap().alive = Some(false);
+        dead.player.as_mut().unwrap().deaths = Some(1);
+        let now = r.at(703 + gap);
+        r.queue.update(&mut r.ctx, &dead, &r.store, now);
+        let mut post = point(710, 20, 0, 0);
+        post.map.as_mut().unwrap().game_state = Some(d2buddy_core::STATE_POST_GAME.into());
+        r.push(post);
+        let line = r.ctx.local_review();
+        assert_eq!(line.contains("80%降到60%"), expected, "{line}");
+        if expected {
+            assert!(line.contains("11分43秒观察到阵亡") && line.contains("无法确认死因"));
+        }
+    }
+}
+
+#[test]
+fn death_review_reads_only_the_last_recent_living_inventory() {
+    for (at, cast, charges, cd, bkb_cd, expected) in [
+        (702, Some(true), Some(6), 0, 0, "魔杖有6点充能，显示可用"),
+        (702, Some(false), Some(0), 0, 33, "魔杖没有充能"),
+        (702, None, None, 4, 0, "魔杖冷却还剩4秒"),
+        (702, Some(true), None, 0, 33, ""),
+        (702, Some(false), Some(6), 0, 0, ""),
+        (701, Some(true), Some(6), 0, 0, ""),
+    ] {
+        let mut r = game();
+        r.push(point(700, 20, 0, 90));
+        let mut last = point(at, 20, 0, 40);
+        let slots = &mut last.hero.as_mut().unwrap().items;
+        for (slot, name, cooldown) in [
+            ("slot1", "black_king_bar", bkb_cd),
+            ("slot2", "magic_wand", cd),
+            ("slot6", "magic_stick", 9),
+        ] {
+            slots.insert(
+                slot.into(),
+                d2buddy_gsi::ItemSlot {
+                    name: Some(format!("item_{name}")),
+                    cooldown: Some(cooldown),
+                    can_cast: cast,
+                    charges,
+                    ..Default::default()
+                },
+            );
+        }
+        r.push(last);
+        let mut dead = gear(703, "slot1", "black_king_bar");
+        let hero = dead.hero.as_mut().unwrap();
+        hero.alive = Some(false);
+        hero.health_percent = Some(0);
+        hero.items.get_mut("slot1").unwrap().cooldown = Some(88);
+        r.push(dead);
+        let mut post = point(710, 20, 0, 0);
+        post.map.as_mut().unwrap().game_state = Some(d2buddy_core::STATE_POST_GAME.into());
+        r.push(post);
+        let line = r.ctx.local_review();
+        assert!(line.contains("90%降到40%"), "{line}");
+        assert_eq!(
+            line.contains("黑皇杖冷却还剩33秒"),
+            at == 702 && bkb_cd == 33,
+            "{line}"
+        );
+        assert_eq!(
+            line.contains("黑皇杖显示可用"),
+            at == 702 && bkb_cd == 0 && cast == Some(true),
+            "{line}"
+        );
+        assert!(!line.contains("88秒") && !line.contains("魔棒"), "{line}");
+        assert_eq!(line.contains("魔杖"), !expected.is_empty(), "{line}");
+        assert!(line.contains(expected), "{line}");
+    }
+}

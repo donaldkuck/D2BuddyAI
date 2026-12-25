@@ -31,10 +31,14 @@ drill="LastHit5"
 five=17
 ten=42
 deaths=0
+bkb_ready_at_death=true
+wand_ready_at_death=false
 [games.stats.items]
 bottle=85
 ''')
         row, = dashboard.load_games(self.path)
+        self.assertIs(row["bkb_ready_at_death"], True)
+        self.assertNotIn("wand_ready_at_death", row)
         self.assertEqual((row["deaths"], row["items"]["魔瓶"]), (0,85))
         self.assertEqual(dashboard.build(self.path, self.output),1)
         page = self.output.read_text()

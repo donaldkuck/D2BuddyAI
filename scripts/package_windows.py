@@ -17,10 +17,19 @@ def stage(dest, app, overlay):
         shutil.copyfile(ROOT / "data" / name, dest / "data" / name)
     shutil.copy2(app, dest / "d2buddy-ai.exe")
     shutil.copy2(overlay, dest / "d2-overlay.exe")
-    for source, name in (("start.cmd", "启动游戏联动.cmd"), ("check.cmd", "检查游戏连接.cmd"),
-                         ("使用说明.txt", "使用说明.txt")):
-        text = (ROOT / "scripts/windows" / source).read_text(encoding="utf-8")
-        (dest / name).write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+
+
+def verify_setup(exe, tmp):
+    steam = tmp / "Steam"
+    cfg = steam / "steamapps/common/dota 2 beta/game/dota/cfg"
+    cfg.mkdir(parents=True)
+    env = dict(os.environ, STEAM_PATH=str(steam), HOME=str(tmp), USERPROFILE=str(tmp))
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        env.pop(key, None)
+    subprocess.run([exe], cwd=tmp, env=env, timeout=30, check=True)
+    settings = cfg / "gamestate_integration/gamestate_integration_d2buddy.cfg"
+    if "127.0.0.1" not in settings.read_text(encoding="utf-8"):
+        raise RuntimeError("Desktop setup failed")
 
 
 def verify(dest):
@@ -47,6 +56,19 @@ if __name__ == "__main__":
     target = ROOT / "target"
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "游戏联动 Windows"
-        stage(dest, target / "release/d2buddy-ai.exe", target / "d2-overlay.exe")
-        verify(dest)
+        dest.mkdir()
+        csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework/v4.0.30319/csc.exe"
+        subprocess.run([csc, "/nologo", "/codepage:65001", "/target:winexe", "/optimize+",
+                        "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
+                        f"/out:{dest / 'D2Buddy.exe'}", ROOT / "scripts/windows/Desktop.cs"], check=True)
+        shutil.copyfile(ROOT / "scripts/windows/使用说明.txt", dest / "使用说明.txt")
+        stage(dest / "app", target / "release/d2buddy-ai.exe", target / "d2-overlay.exe")
+        test = dest / "SetupTest.exe"
+        subprocess.run([csc, "/nologo", "/codepage:65001", "/target:winexe", "/define:TEST_SETUP",
+                        "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
+                        f"/out:{test}", ROOT / "scripts/windows/Desktop.cs"], check=True)
+        verify_setup(test, Path(tmp))
+        test.unlink()
+        verify(dest / "app")
+        (dest / "sample.jsonl").unlink()
         shutil.copytree(dest, target / "windows-portable")

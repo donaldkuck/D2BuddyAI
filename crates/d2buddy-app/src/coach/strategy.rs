@@ -60,6 +60,7 @@ pub(super) fn guide(prompt: &mut ChatPrompt, s: Option<&GameSnapshot>, lane: Opt
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanKind {
     Routine,
+    CoreRally,
     Tower((&'static str, &'static str)),
     Objective(i64),
     Equipment(Gear),
@@ -123,6 +124,7 @@ pub(super) struct Strategy {
     last_objective: Option<i64>,
     participation: Option<Participation>,
     last_conversion: Option<i64>,
+    last_rally: Option<i64>,
     died_at: Option<i64>,
     last_death: Option<(i64, &'static str)>,
 }
@@ -387,11 +389,14 @@ impl GameContext {
             {
                 kind = gear;
                 advice
-            } else if s.status.main_items.iter().any(|id| {
-                !p.items.contains(id)
-                    && is_core_item(hero, id)
-                    && !Gear::ALL.iter().any(|g| g.key() == id)
-            }) {
+            } else if state.last_rally.is_none_or(|last| t - last >= 120)
+                && s.status.main_items.iter().any(|id| {
+                    !p.items.contains(id)
+                        && is_core_item(hero, id)
+                        && !Gear::ALL.iter().any(|g| g.key() == id)
+                })
+            {
+                kind = PlanKind::CoreRally;
                 if support {
                     "关键装到手，先和队友选好下一座要推的塔，再一起补周围视野。".into()
                 } else {
