@@ -13,6 +13,17 @@ mod strategy;
 mod tactics;
 mod tempo;
 pub(super) use alerts::{AlertQueue, Ticket};
+
+pub(crate) fn write_dashboard(
+    history: &Path,
+    store: &MetaStore,
+) -> anyhow::Result<(std::path::PathBuf, usize)> {
+    practice::Practice::write_dashboard_files(history, store)
+}
+
+pub(crate) fn practice_record_count(path: &Path) -> usize {
+    practice::practice_record_count(path)
+}
 use d2buddy_core::{
     GameEvent, GameSnapshot, StateMachine, TriggerConfig, STATE_HERO_SELECTION, STATE_POST_GAME,
 };
@@ -22,6 +33,7 @@ use d2buddy_llm::{
 };
 use d2buddy_meta::MetaStore;
 use d2buddy_vision::Focus;
+use std::path::Path;
 use std::time::Instant;
 #[cfg(feature = "replay")]
 pub(super) use strategy::PlanKind;

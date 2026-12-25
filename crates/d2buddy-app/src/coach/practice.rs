@@ -144,6 +144,47 @@ impl Practice {
         Self::write_private(path, &text)
     }
 
+    fn open_checked(path: &Path) -> anyhow::Result<Self> {
+        let (records, style) = match fs::read_to_string(path) {
+            Ok(text) => {
+                let h: History = toml::from_str(&text)
+                    .map_err(|e| anyhow::anyhow!("训练档案格式不正确：{e}"))?;
+                anyhow::ensure!(
+                    matches!(h.version, 1..=3) && h.games.len() <= MAX_GAMES,
+                    "训练档案版本或记录数不符合要求"
+                );
+                anyhow::ensure!(
+                    h.games
+                        .iter()
+                        .all(|r| r.stats.as_ref().is_none_or(|s| h.version == 3 && s.valid())),
+                    "训练档案包含无效读数"
+                );
+                (h.games, h.style)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (vec![], Style::Normal),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            records,
+            style,
+            path: Some(path.into()),
+            ..Default::default()
+        })
+    }
+
+    /// 把已有练习档案生成离线 HTML 看板，不修改练习档案本身。
+    pub(crate) fn write_dashboard_files(
+        history: &Path,
+        store: &MetaStore,
+    ) -> anyhow::Result<(PathBuf, usize)> {
+        let practice = Self::open_checked(history)?;
+        if let Some(parent) = history.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        practice.write_dashboard(history, store)?;
+        Ok((history.with_file_name("growth-dashboard.html"), practice.records.len()))
+    }
+
     fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
         use std::io::Write;
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -341,8 +382,7 @@ impl Practice {
         self.last_tip
     }
 
-    pub fn finish(&mut self, store: &MetaStore, outcome: Option<Outcome>) -> Option<String> {
-        self.death_pattern = None;
+    pub fn finish(&mut self, store: &MetaStore, outcome: Option<Outcome>) -> Option<String> {        self.death_pattern = None;
         self.last_tip = None;
         self.finished_goal = None;
         let mut r = std::mem::take(&mut self.round);
@@ -578,4 +618,8 @@ impl Practice {
             _ => None,
         }
     }
+}
+
+pub(crate) fn practice_record_count(path: &std::path::Path) -> usize {
+    Practice::open_checked(path).map_or(0, |p| p.records.len())
 }

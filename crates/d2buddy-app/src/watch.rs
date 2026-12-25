@@ -1,6 +1,7 @@
 //! Dota 生命周期内只接收本机 GSI。退出游戏时释放监听器并销毁对局上下文。
 use super::{
-    coach, gsi_check, mode_override, AppConfig, Args, GameContext, MetaStore, UnconfiguredLlm,
+    coach, diagnostics, gsi_check, mode_override, AppConfig, Args, GameContext, MetaStore,
+    UnconfiguredLlm,
 };
 use anyhow::Result;
 use std::time::{Duration, Instant};
@@ -9,6 +10,9 @@ use tokio::{net::TcpListener, sync::mpsc, time};
 pub(super) async fn run(args: &Args, cfg: &AppConfig, store: &MetaStore) -> Result<()> {
     let port = args.port.unwrap_or(cfg.gsi_port);
     anyhow::ensure!(port > 0, "联动需要固定的 GSI 端口");
+    let mut quality = diagnostics::Quality::open();
+    quality.begin_session();
+    diagnostics::log(&format!("watch: start on port {port}"));
     let desktop = std::env::var_os("D2BUDDY_DESKTOP").is_some();
     if desktop {
         println!("等待 Dota 2。关闭窗口即可停止教练。");
@@ -64,8 +68,10 @@ pub(super) async fn run(args: &Args, cfg: &AppConfig, store: &MetaStore) -> Resu
             store,
             &mut poll,
             gsi_check::dota_running,
+            &mut quality,
         )
         .await?;
+        diagnostics::log("watch: game exited, port released");
         println!("[联动] 游戏已退出，端口已释放，等待下次启动。");
     }
 }
@@ -77,6 +83,7 @@ async fn session(
     store: &MetaStore,
     poll: &mut time::Interval,
     mut running: impl FnMut() -> Option<bool>,
+    quality: &mut diagnostics::Quality,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(256);
     let server = d2buddy_gsi::serve_bound(listener, tx);
@@ -85,6 +92,8 @@ async fn session(
     let panel = overlay();
     let mut displayed: Option<(coach::Ticket, String)> = None;
     let mut alerts = coach::AlertQueue::default();
+    let mut alert_started_at: Option<Instant> = None;
+    let mut post_recorded = false;
     loop {
         tokio::select! {
             result=&mut server=>return result,
@@ -121,17 +130,25 @@ async fn session(
                 if last.is_none(){println!("[联动] 已收到游戏推送。");}
                 last=Some(Instant::now());
                 let now=Instant::now();
+                let post = frame.map.as_ref().and_then(|m| m.game_state.as_deref()) == Some("DOTA_GAMERULES_STATE_POST_GAME");
+                if post && !post_recorded { quality.game_finished(); post_recorded = true; }
+                else if !post { post_recorded = false; }
                 if displayed.is_some() && ctx.invalidates_alert(&frame){displayed=None;}
-                alerts.update(ctx,&frame,store,now);
+                let stopped = alerts.update(ctx,&frame,store,now);
+                if stopped && alert_started_at.take().is_some() { quality.alert_cancelled(); }
                 if displayed.as_ref().is_some_and(|(ticket,_)|!ticket.valid(ctx,now)){displayed=None;}
                 if let Some(turn)=alerts.start(ctx,now){
+                    quality.alert_started();
+                    alert_started_at=Some(now);
                     // 仅本地回复。需要模型或视觉的回合不播放，也不登记为已送达。
                     let (out,_rx)=mpsc::channel(2);
                     match turn.stream(&UnconfiguredLlm,out).await {
                         Ok(line) if !line.is_empty()=>{println!("教练  {line}");
                         displayed=Some((coach::Ticket::new(ctx,&turn,now),line));
-                        alerts.complete(ctx,now);}
-                        _=>alerts.cancel(),
+                        alerts.complete(ctx,now);
+                        if let Some(at)=alert_started_at.take(){quality.alert_completed(at.elapsed());}}
+                        Ok(_)=>{alerts.cancel();if alert_started_at.take().is_some(){quality.alert_cancelled();}}
+                        Err(_)=>{quality.llm_error();alerts.cancel();if alert_started_at.take().is_some(){quality.alert_cancelled();}}
                     }
                 }
                 if let Some(tx)=&panel{
@@ -157,9 +174,10 @@ mod tests {
         let mut poll = time::interval(Duration::from_millis(15));
         let (tx, mut commands) = mpsc::channel(2);
         let running = std::cell::Cell::new(None);
+        let mut quality = diagnostics::Quality::default();
         let server = session(&mut commands, listener, &mut ctx, &store, &mut poll, || {
             running.get()
-        });
+        }, &mut quality);
         let client = async {
             tx.send("2".into()).await.unwrap();
             let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();

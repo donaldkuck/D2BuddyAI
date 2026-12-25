@@ -101,6 +101,67 @@ fn compare(
 
 #[cfg(any(feature = "voice-local", test))]
 impl Practice {
+    fn death_answer(
+        &self,
+        store: &MetaStore,
+        hero: Option<&str>,
+        lane: Option<Lane>,
+    ) -> String {
+        let Some(last) = self.records.iter().rev().find(|r| {
+            r.patch == store.patch_version()
+                && store.hero(&r.hero).is_some()
+                && hero.is_none_or(|h| r.hero == h)
+                && lane.is_none_or(|l| r.lane == l)
+        }) else {
+            return "当前版本还没有匹配的已结束对局，无法分析阵亡情况。".into();
+        };
+        let games: Vec<_> = self
+            .records
+            .iter()
+            .rev()
+            .filter(|r| {
+                r.patch == last.patch
+                    && r.hero == last.hero
+                    && r.lane == last.lane
+            })
+            .filter_map(|r| r.stats.as_ref())
+            .take(5)
+            .collect();
+        if games.is_empty() {
+            return "最近匹配的对局缺少阵亡和保命装备记录，无法分析阵亡情况。".into();
+        }
+        let name = store
+            .guides()
+            .hero(&last.hero)
+            .map_or("这个英雄", |h| h.zh.as_str());
+        let early = games
+            .iter()
+            .filter(|g| g.deaths.is_some_and(|d| d >= 2))
+            .count();
+        let bkb = games.iter().filter(|g| g.bkb_ready_at_death).count();
+        let wand = games.iter().filter(|g| g.wand_ready_at_death).count();
+        let mut line = format!(
+            "最近同版本{name}打{}的{}局里，有{early}局在十分钟时已至少阵亡两次",
+            last.lane.label(),
+            games.len()
+        );
+        if bkb > 0 || wand > 0 {
+            line.push_str(&format!(
+                "；阵亡前黑皇杖显示可用{bkb}局，魔棒或魔杖显示可用{wand}局"
+            ));
+        }
+        line.push_str("。这些读数不能确认死因或漏用。");
+        if let Some(tip) = self
+            .repeat(&last.hero, last.lane, &last.patch)
+            .and_then(|d| d.tip())
+            .or_else(|| self.adaptive_tip(&last.hero, last.lane, &last.patch))
+        {
+            line.push_str("下一局先练：");
+            line.push_str(tip);
+        }
+        line
+    }
+
     pub(super) fn progress(
         &self,
         text: &str,
@@ -108,6 +169,37 @@ impl Practice {
         hero: Option<&str>,
         lane: Option<Lane>,
     ) -> Option<String> {
+        let why_deaths = [
+            "为什么总死",
+            "为什么老死",
+            "为什么总是死",
+            "为什么老是死",
+            "怎么总死",
+            "怎么老死",
+            "总是阵亡",
+            "经常阵亡",
+            "为什么一直死",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+            || (["为什么", "为啥", "怎么"]
+                .iter()
+                .any(|word| text.contains(word))
+                && [
+                    "总死",
+                    "老死",
+                    "老是死",
+                    "总是死",
+                    "一直死",
+                    "经常死",
+                    "总是阵亡",
+                    "经常阵亡",
+                ]
+                .iter()
+                .any(|word| text.contains(word)));
+        if why_deaths {
+            return Some(self.death_answer(store, hero, lane));
+        }
         let gear = ["最近几局装备节奏", "最近几局出装快了吗", "装备成型变快了吗"].contains(&text);
         let deaths = ["最近几局死亡次数", "最近几局死得少了吗", "我最近死得少了吗"].contains(&text);
         let plan = ["下局练什么", "下一局练什么", "下局练什么好"].contains(&text);
@@ -121,7 +213,16 @@ impl Practice {
             && !deaths
             && !plan
             && !hits
-            && !["跨局分析", "最近几局表现怎么样", "最近几局有进步吗"].contains(&text)
+            && ![
+                "跨局分析",
+                "最近几局表现怎么样",
+                "最近几局有进步吗",
+                "我最近有什么进步",
+                "最近有什么进步",
+                "我最近进步了吗",
+                "最近进步了吗",
+            ]
+            .contains(&text)
         {
             return None;
         }

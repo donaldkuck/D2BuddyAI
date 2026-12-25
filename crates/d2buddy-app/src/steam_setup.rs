@@ -1,6 +1,6 @@
 //! Edit only the direct LaunchOptions value under Steam/apps/570.
-use anyhow::{ensure, Context, Result};
-use std::{fs, io::Write, path::Path};
+use anyhow::{bail, ensure, Context, Result};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 
 const FLAG: &str = "-gamestateintegration";
 const SCOPE: &[&str] = &[
@@ -126,29 +126,259 @@ fn update(path: &Path, idle: impl Fn() -> bool) -> Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result?;
-    println!("启动选项已设置。重新打开 Steam 和游戏即可。");
+    println!("Steam 启动选项已设置。重新打开 Steam 和游戏即可。");
     Ok(())
 }
 
-pub(super) fn configure() -> Result<()> {
-    let mut files = Vec::new();
-    for root in d2buddy_gsi::steam_root_candidates() {
-        for entry in fs::read_dir(root.join("userdata")).into_iter().flatten() {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().parse::<u64>().is_err() {
-                continue;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteamAccount {
+    id: String,
+    persona: String,
+    account: String,
+    most_recent: bool,
+    timestamp: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AccountCandidate {
+    pub(super) id: String,
+    pub(super) file: PathBuf,
+    login: Option<SteamAccount>,
+}
+
+impl AccountCandidate {
+    pub(super) fn label(&self) -> String {
+        self.login.as_ref().map_or_else(
+            || format!("Steam 账号（尾号 {}）", &self.id[self.id.len().saturating_sub(4)..]),
+            |a| {
+                if !a.persona.is_empty() {
+                    a.persona.clone()
+                } else if !a.account.is_empty() {
+                    a.account.clone()
+                } else {
+                    format!("Steam 账号（尾号 {}）", &a.id[a.id.len().saturating_sub(4)..])
+                }
+            },
+        )
+    }
+}
+
+enum VdfToken {
+    Text(String),
+    Open,
+    Close,
+}
+
+fn vdf_tokens(text: &str) -> Vec<VdfToken> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let mut s = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(&next) = chars.peek() {
+                                if next == '"' || next == '\\' {
+                                    s.push(next);
+                                    chars.next();
+                                } else {
+                                    s.push('\\');
+                                }
+                            } else {
+                                s.push('\\');
+                            }
+                        }
+                        '"' => break,
+                        _ => s.push(c),
+                    }
+                }
+                out.push(VdfToken::Text(s));
             }
-            let path = entry.path().join("config/localconfig.vdf");
-            if path.is_file() && !files.contains(&path) {
-                files.push(path);
+            '{' => out.push(VdfToken::Open),
+            '}' => out.push(VdfToken::Close),
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
             }
+            _ => {}
         }
     }
+    out
+}
+
+enum VdfValue {
+    Text(String),
+    Object(Vec<(String, VdfValue)>),
+}
+
+fn vdf_object(
+    tokens: &[VdfToken],
+    pos: &mut usize,
+    closing: bool,
+) -> Option<Vec<(String, VdfValue)>> {
+    let mut out = Vec::new();
+    loop {
+        if *pos >= tokens.len() {
+            return (!closing).then_some(out);
+        }
+        if closing && matches!(tokens[*pos], VdfToken::Close) {
+            *pos += 1;
+            return Some(out);
+        }
+        let VdfToken::Text(key) = &tokens[*pos] else {
+            return None;
+        };
+        *pos += 1;
+        match tokens.get(*pos)? {
+            VdfToken::Text(value) => {
+                *pos += 1;
+                out.push((key.clone(), VdfValue::Text(value.clone())));
+            }
+            VdfToken::Open => {
+                *pos += 1;
+                out.push((key.clone(), VdfValue::Object(vdf_object(tokens, pos, true)?)));
+            }
+            VdfToken::Close => return None,
+        }
+    }
+}
+
+fn field<'a>(fields: &'a [(String, VdfValue)], name: &str) -> Option<&'a str> {
+    fields.iter().find_map(|(key, value)| match value {
+        VdfValue::Text(v) if key.eq_ignore_ascii_case(name) => Some(v.as_str()),
+        _ => None,
+    })
+}
+
+fn parse_loginusers(text: &str) -> Vec<SteamAccount> {
+    let tokens = vdf_tokens(text);
+    let mut pos = 0;
+    let Some(root) = vdf_object(&tokens, &mut pos, false) else {
+        return Vec::new();
+    };
+    let Some((_, VdfValue::Object(users))) = root
+        .iter()
+        .find(|(key, value)| key.eq_ignore_ascii_case("users") && matches!(value, VdfValue::Object(_)))
+    else {
+        return Vec::new();
+    };
+    users
+        .iter()
+        .filter_map(|(id, value)| {
+            let VdfValue::Object(fields) = value else {
+                return None;
+            };
+            let flag = |name| field(fields, name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            Some(SteamAccount {
+                id: id.clone(),
+                persona: field(fields, "PersonaName")
+                    .or_else(|| field(fields, "#PersonaName"))
+                    .unwrap_or_default()
+                    .to_string(),
+                account: field(fields, "AccountName").unwrap_or_default().to_string(),
+                most_recent: flag("MostRecent") || flag("AutoLogin"),
+                timestamp: field(fields, "Timestamp")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn matches_account_folder(login_id: &str, folder: &str) -> bool {
+    if login_id == folder {
+        return true;
+    }
+    login_id
+        .parse::<u64>()
+        .ok()
+        .and_then(|id| id.checked_sub(76_561_197_960_265_728))
+        .is_some_and(|account_id| account_id.to_string() == folder)
+}
+
+/// 列出所有能找到 localconfig.vdf 的 Steam 账号，并带上 loginusers.vdf 的身份信息。
+pub(super) fn account_candidates() -> Vec<AccountCandidate> {
+    let mut out: Vec<AccountCandidate> = Vec::new();
+    for root in d2buddy_gsi::steam_root_candidates() {
+        let logins = fs::read_to_string(root.join("config/loginusers.vdf"))
+            .map(|text| parse_loginusers(&text))
+            .unwrap_or_default();
+        for entry in fs::read_dir(root.join("userdata"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if id.parse::<u64>().is_err() {
+                continue;
+            }
+            let file = entry.path().join("config/localconfig.vdf");
+            if !file.is_file() || out.iter().any(|c| c.file == file) {
+                continue;
+            }
+            out.push(AccountCandidate {
+                login: logins
+                    .iter()
+                    .find(|a| matches_account_folder(&a.id, &id))
+                    .cloned(),
+                id,
+                file,
+            });
+        }
+    }
+    out
+}
+
+fn active_index(candidates: &[AccountCandidate]) -> Option<usize> {
+    if candidates.len() == 1 {
+        return Some(0);
+    }
+    let active: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.login.as_ref().is_some_and(|a| a.most_recent))
+        .map(|(i, _)| i)
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let best = active
+        .iter()
+        .copied()
+        .max_by_key(|&i| candidates[i].login.as_ref().map_or(0, |a| a.timestamp))?;
+    let timestamp = candidates[best].login.as_ref().map_or(0, |a| a.timestamp);
+    let tied = active
+        .iter()
+        .filter(|&&i| candidates[i].login.as_ref().map_or(0, |a| a.timestamp) == timestamp)
+        .count();
+    (tied == 1).then_some(best)
+}
+
+pub(super) fn selected_account() -> Option<AccountCandidate> {
+    let candidates = account_candidates();
+    active_index(&candidates).map(|i| candidates[i].clone())
+}
+
+pub(super) fn configure() -> Result<()> {
+    let candidates = account_candidates();
     ensure!(
-        files.len() == 1,
-        "未识别到唯一 Steam 账号，请使用「复制启动选项」手动设置"
+        !candidates.is_empty(),
+        "未找到 Steam 账号配置，请先启动一次 Steam 和 Dota 2 后再试"
     );
-    update(&files[0], super::gsi_check::steam_idle)
+    let Some(index) = active_index(&candidates) else {
+        bail!(
+            "检测到 {} 个 Steam 账号，但无法确定当前账号。请先启动一次 Steam 并完全退出后重试；仍不行请用「复制启动选项」手动设置",
+            candidates.len()
+        );
+    };
+    let chosen = &candidates[index];
+    println!("当前 Steam 账号：{}", chosen.label());
+    update(&chosen.file, super::gsi_check::steam_idle)
 }
 
 #[cfg(test)]
@@ -181,5 +411,53 @@ mod tests {
         assert_eq!(fs::read_to_string(backup).unwrap(), previous);
         assert!(edit(&text.replace("apps", "other")).is_err());
         fs::remove_dir_all(path).unwrap();
+    }
+
+    fn candidate(id: &str, login: Option<SteamAccount>) -> AccountCandidate {
+        AccountCandidate {
+            id: id.into(),
+            file: PathBuf::from(format!("/tmp/{id}/localconfig.vdf")),
+            login,
+        }
+    }
+
+    #[test]
+    fn selects_most_recent_steam_account() {
+        let parsed = parse_loginusers(
+            r#"
+            "users"
+            {
+                "76561198000000001"
+                {
+                    "AccountName" "old"
+                    "PersonaName" "Old \"Main\""
+                    "MostRecent" "0"
+                    "Timestamp" "100"
+                }
+                "76561198000000002"
+                {
+                    "AccountName" "alt"
+                    "PersonaName" "Alt"
+                    "MostRecent" "1"
+                    "Timestamp" "200"
+                }
+            }
+            "#,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].persona, "Old \"Main\"");
+        let list = vec![
+            candidate("76561198000000001", Some(parsed[0].clone())),
+            candidate("76561198000000002", Some(parsed[1].clone())),
+        ];
+        assert_eq!(active_index(&list), Some(1));
+        let tied = vec![
+            candidate("1", Some(SteamAccount { id: "1".into(), most_recent: true, timestamp: 5, persona: String::new(), account: String::new() })),
+            candidate("2", Some(SteamAccount { id: "2".into(), most_recent: true, timestamp: 5, persona: String::new(), account: String::new() })),
+        ];
+        assert_eq!(active_index(&tied), None);
+        assert_eq!(active_index(&list[..1]), Some(0));
+        assert!(matches_account_folder("76561197960265729", "1"));
+        assert!(!matches_account_folder("not-a-steamid", "123"));
     }
 }

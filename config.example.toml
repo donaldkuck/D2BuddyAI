@@ -22,6 +22,7 @@ coach_mode = "macro"  # "macro" | "detailed"
 meta_path = "data/meta_current.json"
 
 # 可选。设置后本地保存最近 500 条练习分类、补刀、阵亡、装备首次观测时间和讲解偏好，不写入对话原文。
+# 桌面版未设置时默认保存在用户数据目录；命令行模式未设置时仅在本次运行保留。
 # practice_path = "practice.toml"
 # auto_dashboard = true  # 成功保存赛后档案时在同目录生成 growth-dashboard.html
 

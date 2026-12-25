@@ -27,3 +27,23 @@ cargo run -p d2buddy-app -- --verbose-snapshots
 拷到 Dota 2 的 `game/dota/cfg/gamestate_integration/` 子目录，保留文件名。启动选项同上。
 旧版配置缺少 `data`，请重新生成。自定义端口时，安装和运行都要传相同的 `--port N`。
 详见[本地人机局验证记录](./bot-smoke-test.md)。
+
+## 桌面命令与发布流程
+
+```bash
+# 查看连接状态清单 / 不依赖 Python 生成成长看板 / 导出脱敏诊断包
+cargo run -p d2buddy-app -- --desktop-status
+cargo run -p d2buddy-app -- --dashboard --open
+cargo run -p d2buddy-app -- --export-diagnostics
+cargo run -p d2buddy-app -- --version
+cargo run -p d2buddy-app -- --check-update
+
+# 可选：下载本地语音模型（约 500 MB）并启动带 GSI 的语音教练
+cargo run -p d2buddy-app --features voice-local -- --voice-setup
+cargo run -p d2buddy-app --features voice-local -- --desktop-voice
+```
+
+- 桌面窗口设置 `D2BUDDY_DESKTOP=1` 时，默认把 `practice.toml`、`growth-dashboard.html`、`quality.json`、`d2buddy.log` 与可选语音模型存入用户数据目录；可用 `D2BUDDY_DATA_DIR` 覆盖，便于测试。
+- 发布：更新 `Cargo.toml` 的 workspace 版本并提交，推送 `v*` 标签即可触发 `.github/workflows/release.yml`，自动构建 Windows/macOS 包含语音能力的桌面包并上传到对应 GitHub Release。带 `-` 的标签（如 `v0.3.0-beta.1`）自动标记为预发布。
+- `--voice-setup` 和“语音教练”首次下载模型时需要联网；下载完成后语音识别、问答与合成均在本机完成。桌面包本身不包含模型。
+- 本地诊断包默认写到用户数据目录的 `d2buddy-diagnostics-<时间戳>.txt`，只包含版本、不含密钥的配置摘要、连接状态枚举、训练记录数和本地计数，可手动附带发送。

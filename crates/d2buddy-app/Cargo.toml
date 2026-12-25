@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 # --features voice-local 时才编译本地离线语音 POC（拉起 sherpa-onnx + cpal）
-voice-local = ["d2buddy-voice/local"]
+voice-local = ["d2buddy-voice/local", "dep:bzip2", "dep:tar", "dep:futures-util"]
 # 截图感知：整窗截图和视觉模型（需系统屏幕录制权限）
 voice-vision = ["d2buddy-vision/capture"]
 # 离线解析 Dota 2 客户端录像，日常监听无需安装解析器。
@@ -27,6 +27,10 @@ d2buddy-vision = { path = "../d2buddy-vision" }
 d2buddy-voice = { path = "../d2buddy-voice" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 url = "2"
+reqwest.workspace = true
+bzip2 = { version = "0.4", optional = true }
+tar = { version = "0.4", optional = true }
+futures-util = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

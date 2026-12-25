@@ -12,9 +12,14 @@
 //! 控制台文本输出走通采集 -> 差分 -> 知识库 -> 提示 的完整数据闭环。
 
 mod coach;
+mod diagnostics;
+mod profile;
 #[cfg(feature = "replay")]
 mod replay;
+mod update;
 mod vision;
+#[cfg(feature = "voice-local")]
+mod voice_models;
 #[cfg(feature = "voice-local")]
 use coach::build_question_prompt;
 use coach::GameContext;
@@ -153,6 +158,14 @@ struct Args {
     print_gsi_cfg: bool,
     install_gsi_cfg: bool,
     desktop_setup: bool,
+    desktop_status: bool,
+    dashboard: bool,
+    dashboard_open: bool,
+    export_diagnostics: bool,
+    check_update: bool,
+    version: bool,
+    voice_setup: bool,
+    desktop_voice: bool,
     verbose_snapshots: bool,
     config: Option<PathBuf>,
     meta: Option<PathBuf>,
@@ -204,6 +217,18 @@ fn parse_args() -> Result<Args> {
             "--check-gsi" => args.check_gsi = true,
             "--print-gsi-cfg" => args.print_gsi_cfg = true,
             "--desktop-setup" => { args.install_gsi_cfg = true; args.desktop_setup = true; }
+            "--desktop-status" => args.desktop_status = true,
+            "--dashboard" => args.dashboard = true,
+            "--open" => args.dashboard_open = true,
+            "--export-diagnostics" => args.export_diagnostics = true,
+            "--check-update" => args.check_update = true,
+            "--version" => args.version = true,
+            "--voice-setup" => args.voice_setup = true,
+            "--desktop-voice" => {
+                args.desktop_voice = true;
+                args.voice_listen = true;
+                args.with_gsi = true;
+            }
             "--install-gsi-cfg" => args.install_gsi_cfg = true,
             "--verbose-snapshots" => args.verbose_snapshots = true,
             "--config" => {
@@ -327,7 +352,7 @@ fn parse_args() -> Result<Args> {
             }
             "--play" => args.play = true,
             "-h" | "--help" => {
-                println!("D2Buddy AI (Phase 1)\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--watch-dota | --gsi-dump DIR | --gsi-replay FILE | --check-gsi | --print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nLOCAL VOICE POC (build with --features voice-local):\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n    [--voice-input FILE.wav] [--output-wav LAST.wav]        replay through the listener without a microphone\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  [--tts-backend kokoro|piper|melo] [--tts-speed RATE]\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n\nREPLAY (--features replay):\n  --replay FILE.dem | latest                Offline macro coach, no network or capture\n    --study-lanes                           Export early lane observations as JSON\n\nVISION (live capture or VLM requires --features voice-vision):\n  --vision-test [--vision-input FILE | --vision-save FILE.png] [--vision-provider local_cv|vlm]\n    Analyze one foreground game window or replay a saved frame. VLM sends the image to the configured endpoint.\n");
+                println!("D2Buddy AI {}\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--watch-dota | --gsi-dump DIR | --gsi-replay FILE | --check-gsi | --print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nDESKTOP:\n  --desktop-setup         install GSI cfg and configure Steam launch options\n  --desktop-status        print human-readable setup checklist\n  --dashboard [--open]    rebuild offline growth dashboard without Python\n  --export-diagnostics    write a redacted local diagnostics report\n  --check-update          check GitHub Releases (network)\n  --version               print application version\n\nLOCAL VOICE (build with --features voice-local):\n  --voice-setup           download optional local speech models on demand\n  --desktop-voice         ensure voice models, then listen with GSI\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n    [--voice-input FILE.wav] [--output-wav LAST.wav]        replay through the listener without a microphone\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  [--tts-backend kokoro|piper|melo] [--tts-speed RATE]\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n\nREPLAY (--features replay):\n  --replay FILE.dem | latest                Offline macro coach, no network or capture\n    --study-lanes                           Export early lane observations as JSON\n\nVISION (live capture or VLM requires --features voice-vision):\n  --vision-test [--vision-input FILE | --vision-save FILE.png] [--vision-provider local_cv|vlm]\n    Analyze one foreground game window or replay a saved frame. VLM sends the image to the configured endpoint.\n", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}"),
@@ -335,6 +360,44 @@ fn parse_args() -> Result<Args> {
     }
     if args.study_lanes && args.replay.is_none() {
         bail!("--study-lanes 需要与 --replay FILE.dem 一起使用");
+    }
+    if args.dashboard_open && !args.dashboard {
+        bail!("--open 需要与 --dashboard 一起使用");
+    }
+    let utility = args.dashboard || args.desktop_status || args.export_diagnostics || args.check_update || args.voice_setup;
+    let voice_active = args.voice_tts_text.is_some()
+        || args.voice_asr_wav.is_some()
+        || args.voice_kws_test.is_some()
+        || args.voice_chat_wav.is_some()
+        || args.voice_mic
+        || args.voice_listen
+        || args.voice_bench
+        || args.desktop_voice;
+    let active = args.demo
+        || args.watch_dota
+        || args.gsi_dump.is_some()
+        || args.gsi_replay.is_some()
+        || args.replay.is_some()
+        || args.check_gsi
+        || args.install_gsi_cfg
+        || args.print_gsi_cfg
+        || args.vision_test
+        || voice_active;
+    if utility && active {
+        bail!("--dashboard / --desktop-status / --export-diagnostics / --check-update / --voice-setup 只能单独运行");
+    }
+    let utility_count = [
+        args.dashboard,
+        args.desktop_status,
+        args.export_diagnostics,
+        args.check_update,
+        args.voice_setup,
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count();
+    if utility_count > 1 {
+        bail!("这些管理命令不能同时使用");
     }
     let recording = args.gsi_dump.is_some() || args.gsi_replay.is_some();
     if recording
@@ -579,15 +642,23 @@ fn playback_sink_kind(args: &Args) -> Result<d2buddy_voice::local::PlaybackSink>
 }
 
 #[cfg(feature = "voice-local")]
+fn local_models_dir(args: &Args) -> PathBuf {
+    args.models_dir.clone().unwrap_or_else(|| {
+        if profile::desktop_active() {
+            profile::data_dir().join("models")
+        } else {
+            PathBuf::from("models")
+        }
+    })
+}
+
+#[cfg(feature = "voice-local")]
 fn make_local_pipeline(
     args: &Args,
     config: &AppConfig,
     backend_override: Option<&str>,
 ) -> Result<d2buddy_voice::local::LocalPipeline> {
-    let dir = args
-        .models_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("models"));
+    let dir = local_models_dir(args);
     let models = d2buddy_voice::local::LocalModels::from_dir(&dir)?;
     let sid = args
         .tts_sid
@@ -863,6 +934,12 @@ async fn run_voice_listen(
     let mut live_decision = false;
     let mut prefix: Option<String> = None;
     let mut alerts = coach::AlertQueue::default();
+    let mut quality = diagnostics::Quality::open();
+    quality.begin_session();
+    diagnostics::log("voice: listening session started");
+    let mut alert_started_at: Option<Instant> = None;
+    let mut current_is_alert = false;
+    let mut post_recorded = false;
     let spoken = Arc::new(std::sync::Mutex::new(String::new()));
     let mut topic = None;
     let followup_window = std::time::Duration::from_secs(followup_secs);
@@ -886,6 +963,7 @@ async fn run_voice_listen(
         }
         if respond_fut.is_none() && !speaking {
             // 玩家提问优先，正在说话时也不抢播提醒。
+            let is_question = pending_question.is_some();
             let prompt = if let Some(q) = pending_question.take() {
                 if args.verbose_snapshots {
                     if let Some(s) = game_ctx.summary(store) {
@@ -896,9 +974,15 @@ async fn run_voice_listen(
                 active_question = Some(q);
                 Some(p)
             } else {
-                alerts.start(&game_ctx, Instant::now())
+                let p = alerts.start(&game_ctx, Instant::now());
+                if p.is_some() {
+                    quality.alert_started();
+                    alert_started_at = Some(Instant::now());
+                }
+                p
             };
             if let Some(mut turn) = prompt {
+                current_is_alert = !is_question;
                 live_decision = turn.live_decision;
                 turn.allow_clarification();
                 topic = turn.topic.take();
@@ -940,6 +1024,10 @@ async fn run_voice_listen(
                     println!("[listen] 听到说话...");
                     if respond_fut.take().is_some() {
                         alerts.cancel();
+                        if current_is_alert && alert_started_at.take().is_some() {
+                            quality.alert_cancelled();
+                        }
+                        current_is_alert = false;
                         let played = speech::interrupt(&player_slot);
                         if played && game_ctx.remember_question(topic.take(), &spoken.lock().unwrap(), Instant::now()+followup_window) && wake_active {
                             wake_until = Some(Instant::now()+followup_window);
@@ -984,6 +1072,9 @@ async fn run_voice_listen(
             gsi = async { gsi_rx.as_mut().expect("guarded by if").recv().await }, if gsi_rx.is_some() => {
                 if let Some(payload) = gsi {
                     let epoch = game_ctx.dialogue_epoch;
+                    let post = payload.map.as_ref().and_then(|m| m.game_state.as_deref()) == Some("DOTA_GAMERULES_STATE_POST_GAME");
+                    if post && !post_recorded { quality.game_finished(); post_recorded = true; }
+                    else if !post { post_recorded = false; }
                     let stop_alert = alerts.update(&mut game_ctx, &payload, store, Instant::now());
                     let reset = epoch != game_ctx.dialogue_epoch;
                     // 只取消已过时的交战判断。其他问题仍由玩家优先，绝不抢在玩家说话时播报。
@@ -998,7 +1089,13 @@ async fn run_voice_listen(
                         pending_question = None;
                     }
                     if stop_alert || reset || stale_decision {
-                        respond_fut = None;
+                        let was_running = respond_fut.take().is_some();
+                        if was_running && current_is_alert {
+                            if alert_started_at.take().is_some() {
+                                quality.alert_cancelled();
+                            }
+                        }
+                        current_is_alert = false;
                         speech::interrupt(&player_slot);
                         topic = None;
                         println!("[coach] 局势已变，停止旧提醒或回答");
@@ -1010,13 +1107,19 @@ async fn run_voice_listen(
             }
             _ = alert_timeout(deadline) => {
                 alerts.cancel();
-                respond_fut = None;
+                if respond_fut.take().is_some() && current_is_alert && alert_started_at.take().is_some() {
+                    quality.alert_cancelled();
+                }
+                current_is_alert = false;
                 speech::interrupt(&player_slot);
                 topic = None;
                 println!("[coach] 主动提醒已过期，停止播报");
             }
             res = async { respond_fut.as_mut().expect("guarded by if").await }, if respond_fut.is_some() => {
                 respond_fut = None;
+                let was_alert = current_is_alert;
+                current_is_alert = false;
+                let started_at = alert_started_at.take();
                 let question = active_question.take();
                 *player_slot.lock().unwrap() = None;
                 let said = std::mem::take(&mut *spoken.lock().unwrap());
@@ -1024,8 +1127,13 @@ async fn run_voice_listen(
                     let now = Instant::now();
                     game_ctx.delivered(question.as_ref().map(|q|q.text.as_str()),&said,store,now);
                     alerts.complete(&mut game_ctx, now);
+                    if was_alert {
+                        if let Some(at) = started_at { quality.alert_completed(at.elapsed()); }
+                    }
                 } else {
                     alerts.cancel();
+                    if res.is_err() { quality.llm_error(); }
+                    if was_alert && started_at.is_some() { quality.alert_cancelled(); }
                 }
                 if res.is_ok() && game_ctx.remember_question(topic.take(), &said, Instant::now()+followup_window) {
                     println!("[coach] 等待口头补充，{followup_secs}秒内可直接回答");
@@ -1055,6 +1163,14 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
         use d2buddy_voice::local::LocalPipeline;
         if args.voice_bench {
             return run_voice_bench(args, config).await;
+        }
+        if args.voice_setup || args.desktop_voice {
+            let dir = local_models_dir(args);
+            voice_models::ensure(&dir).await?;
+            if args.voice_setup && !args.desktop_voice {
+                println!("语音模型已就绪。桌面版可点击「语音教练」；命令行可用 --voice-listen --with-gsi。");
+                return Ok(());
+            }
         }
         let sink = playback_sink_kind(args)?;
         let pipeline = std::sync::Arc::new(make_local_pipeline(
@@ -1338,6 +1454,9 @@ async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<(
 
     let server = tokio::spawn(d2buddy_gsi::serve(addr, tx));
 
+    let mut quality = diagnostics::Quality::open();
+    quality.begin_session();
+    diagnostics::log(&format!("live: listening on {addr}"));
     let llm = make_llm(&config.llm);
     let mut ctx = GameContext::live(
         mode_override(args, config),
@@ -1347,11 +1466,15 @@ async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<(
     ctx.enable_dashboard(config.auto_dashboard);
     let mut alerts = coach::AlertQueue::default();
     let mut output = None;
+    let mut alert_started_at: Option<Instant> = None;
+    let mut post_recorded = false;
     let llm = llm.as_ref();
     println!("[core] state machine ready. Waiting for Dota 2 GSI pushes... (Ctrl+C to stop)");
     loop {
         if output.is_none() {
             if let Some(mut turn) = alerts.start(&ctx, Instant::now()) {
+                quality.alert_started();
+                alert_started_at = Some(Instant::now());
                 let team = ctx.player_team();
                 output = Some(Box::pin(async move {
                     vision::observe(config, &mut turn, false, team.as_deref()).await;
@@ -1368,8 +1491,12 @@ async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<(
             biased;
             data = rx.recv() => {
                 let Some(payload) = data else { break };
+                let post = payload.map.as_ref().and_then(|m| m.game_state.as_deref()) == Some("DOTA_GAMERULES_STATE_POST_GAME");
+                if post && !post_recorded { quality.game_finished(); post_recorded = true; }
+                else if !post { post_recorded = false; }
                 if alerts.update(&mut ctx, &payload, &store, Instant::now()) {
                     output = None;
+                    if alert_started_at.take().is_some() { quality.alert_cancelled(); }
                     println!("\n[coach] 局势已变，停止旧提醒");
                 }
                 if args.verbose_snapshots {
@@ -1382,14 +1509,17 @@ async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<(
             _ = alert_timeout(deadline) => {
                 alerts.cancel();
                 output = None;
+                if alert_started_at.take().is_some() { quality.alert_cancelled(); }
                 println!("\n[coach] 主动提醒已过期，停止输出");
             }
             sent = async { output.as_mut().expect("guarded by if").await }, if output.is_some() => {
                 output = None;
                 if sent {
                     alerts.complete(&mut ctx, Instant::now());
+                    if let Some(at) = alert_started_at.take() { quality.alert_completed(at.elapsed()); }
                 } else {
                     alerts.cancel();
+                    if alert_started_at.take().is_some() { quality.alert_cancelled(); }
                 }
             }
         }
@@ -1444,9 +1574,30 @@ mod gsi_check;
 mod steam_setup;
 mod watch;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<()> {
+async fn run_main() -> Result<()> {
     let args = parse_args()?;
+    if args.version {
+        println!("D2Buddy AI {}", update::CURRENT_VERSION);
+        return Ok(());
+    }
+    if args.check_update {
+        println!("{}", update::check_message().await);
+        return Ok(());
+    }
+    if args.desktop_status || args.export_diagnostics {
+        let mut cfg = load_config(args.config.as_deref())?;
+        profile::apply_desktop_defaults(&mut cfg);
+        let port = args.port.unwrap_or(cfg.gsi_port);
+        if args.desktop_status {
+            let count = profile::effective_practice_path(&cfg)
+                .map(|path| coach::practice_record_count(&path));
+            return gsi_check::desktop_status(port, count);
+        }
+        let path = diagnostics::export(&cfg, port, None)?;
+        println!("诊断包已导出：{}", path.display());
+        println!("文件只含配置摘要、状态和计数，不含 API Key、Steam 账号或聊天原文，可发给开发者。");
+        return Ok(());
+    }
 
     if args.check_gsi || args.print_gsi_cfg || args.install_gsi_cfg {
         let port = match args.port {
@@ -1470,7 +1621,9 @@ async fn main() -> Result<()> {
         d2buddy_gsi::write_cfg(chosen, port)?;
         if args.desktop_setup {
             println!("游戏连接配置已安装。");
-            return steam_setup::configure();
+            steam_setup::configure()?;
+            diagnostics::log("desktop setup completed");
+            return Ok(());
         }
         println!("[gsi] cfg written to {}", chosen.display());
         println!("在 Steam 的 Dota 2 启动选项添加 -gamestateintegration 并重启游戏，状态将推送到 http://127.0.0.1:{port}/");
@@ -1482,7 +1635,8 @@ async fn main() -> Result<()> {
         let path = args.replay.as_deref().context("缺少录像路径")?;
         return replay::run(path, None);
     }
-    let config = load_config(args.config.as_deref())?;
+    let mut config = load_config(args.config.as_deref())?;
+    profile::apply_desktop_defaults(&mut config);
     if let Some(dir) = &args.gsi_dump {
         return d2buddy_gsi::recording::capture(
             ([127, 0, 0, 1], args.port.unwrap_or(config.gsi_port)).into(),
@@ -1502,15 +1656,25 @@ async fn main() -> Result<()> {
     if args.vision_test {
         return vision::run_test(&args, &config).await;
     }
-    config.voice.validate().context("voice config invalid")?;
     let mut store = load_meta(args.meta.as_deref(), &config.meta_path)?;
     store.set_bracket(config.stats_bracket);
     if let Some(b) = store.bracket() {
         println!("[meta] winrate bracket preference set to {b}");
     }
+    if args.dashboard {
+        let history = profile::effective_practice_path(&config)
+            .context("没有可用的练习档案路径，请先设置 practice_path 或使用桌面版")?;
+        let (output, count) = coach::write_dashboard(&history, &store)?;
+        println!("成长看板已更新：{count} 条记录 · {}", output.display());
+        if args.dashboard_open {
+            profile::open_path(&output).context("看板已生成，但无法打开浏览器，请手动打开它")?;
+        }
+        return Ok(());
+    }
+    config.voice.validate().context("voice config invalid")?;
 
     if args.watch_dota {
-        return watch::run(&args,&config,&store).await;
+        return watch::run(&args, &config, &store).await;
     }
     if let Some(path) = &args.gsi_replay {
         let mut ctx = GameContext::live(mode_override(&args, &config), None, config.coach_mode);
@@ -1548,6 +1712,8 @@ async fn main() -> Result<()> {
         || args.voice_mic
         || args.voice_listen
         || args.voice_bench
+        || args.voice_setup
+        || args.desktop_voice
     {
         return run_voice_mode(&args, &config, &store).await;
     }
@@ -1557,4 +1723,14 @@ async fn main() -> Result<()> {
     } else {
         run_live(&config, &args, store).await
     }
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<()> {
+    diagnostics::install_panic_hook();
+    let result = run_main().await;
+    if let Err(error) = &result {
+        diagnostics::log(&format!("error: {error:#}"));
+    }
+    result
 }

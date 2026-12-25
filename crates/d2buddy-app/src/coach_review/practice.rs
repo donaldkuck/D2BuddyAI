@@ -756,3 +756,70 @@ fn death_patterns_count_games_not_deaths_and_survive_restart() {
     assert!(saved.contains("bkb_ready_at_death = true"));
     assert!(!saved.contains("charges") && !saved.contains("health"));
 }
+
+#[test]
+fn voice_growth_queries_cover_deaths_and_recent_progress() {
+    let store = pro::store();
+    let path = std::env::temp_dir().join(format!("d2-growth-ask-{}.toml", std::process::id()));
+    assert!(!path.exists());
+    for (index, hits) in [17, 21].into_iter().enumerate() {
+        let mut ctx = GameContext::live(None, Some(&path), coach::CoachMode::Detailed);
+        let now = Instant::now();
+        opening(&mut ctx, &store, "我打中单", now);
+        ctx.process_at(
+            &stage(300, hits, None, 90),
+            &store,
+            now + Duration::from_secs(300),
+        );
+        let mut mid = stage(600, hits * 2, None, 90);
+        mid.player.as_mut().unwrap().deaths = Some(2);
+        ctx.process_at(&mid, &store, now + Duration::from_secs(600));
+        for (t, hp) in [(700, 90), (701, 40), (702, 0)] {
+            let mut f = stage(t, hits * 2, None, hp);
+            let hero = f.hero.as_mut().unwrap();
+            hero.alive = Some(hp > 0);
+            hero.items.insert(
+                "slot1".into(),
+                d2buddy_gsi::ItemSlot {
+                    name: Some("item_magic_stick".into()),
+                    charges: Some(7),
+                    cooldown: Some(0),
+                    can_cast: Some(true),
+                    ..Default::default()
+                },
+            );
+            ctx.process_at(&f, &store, now + Duration::from_secs(t as u64));
+        }
+        close(&mut ctx, &store, now + Duration::from_secs(2100));
+        if index == 1 {
+            let deaths = ctx.question("我最近为什么总死", &store).prompt.user;
+            assert!(
+                deaths.contains("2局里") && deaths.contains("至少阵亡两次"),
+                "{deaths}"
+            );
+            assert!(deaths.contains("显示可用"), "{deaths}");
+            let progress = ctx.question("我最近有什么进步", &store).prompt.user;
+            assert!(progress.contains("此前1局平均"), "{progress}");
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn dashboard_command_file_builds_without_python_and_rejects_bad_history() {
+    let store = pro::store();
+    let dir = std::env::temp_dir().join(format!("d2-board-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("practice.toml");
+    std::fs::write(&path, "version = 3\ngames = []\nstyle = 'Normal'\n").unwrap();
+    let (output, count) = coach::write_dashboard(&path, &store).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(output, dir.join("growth-dashboard.html"));
+    let page = std::fs::read_to_string(&output).unwrap();
+    assert!(page.contains("D2Buddy") && page.contains("const historyRows=[];"));
+    let bad = dir.join("bad.toml");
+    std::fs::write(&bad, "version = 99\ngames = []\n").unwrap();
+    assert!(coach::write_dashboard(&bad, &store).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

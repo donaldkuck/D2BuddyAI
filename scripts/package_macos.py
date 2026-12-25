@@ -1,10 +1,12 @@
 """Build and verify a self-contained native macOS text coach."""
 from pathlib import Path
+import os
 import plistlib
 import shutil
 import subprocess
 import tempfile
-from package_windows import DATA, ROOT, replace_output, verify_setup
+from package_windows import (DATA, ROOT, app_version, replace_output, smoke_env,
+                            verify_desktop_features, verify_setup)
 
 target = ROOT / "target"
 target.mkdir(exist_ok=True)
@@ -26,8 +28,8 @@ with tempfile.TemporaryDirectory(dir=target, prefix=".package-macos-") as tmp:
                     "-o", binary], check=True)
     (bundle / "Info.plist").write_bytes(plistlib.dumps(dict(
         CFBundleExecutable="D2Buddy", CFBundleName="D2Buddy", CFBundlePackageType="APPL",
-        CFBundleIdentifier="com.donaldkuck.d2buddy", CFBundleVersion="1",
-        CFBundleShortVersionString="0.1", NSHighResolutionCapable=True)))
+        CFBundleIdentifier="com.donaldkuck.d2buddy", CFBundleVersion=app_version(),
+        CFBundleShortVersionString=app_version(), NSHighResolutionCapable=True)))
     test = tmp_path / "SetupTest.app"
     shutil.copytree(app, test)
     test_binary = test / "Contents/MacOS/D2Buddy"
@@ -44,6 +46,8 @@ with tempfile.TemporaryDirectory(dir=target, prefix=".package-macos-") as tmp:
     result = subprocess.run([resources / "d2buddy-ai", "--print-gsi-cfg"],
                             cwd=resources, capture_output=True, check=True)
     assert b"127.0.0.1" in result.stdout
+    verify_desktop_features(resources / "d2buddy-ai", resources,
+                            dict(os.environ), tmp_path / "profile-test")
     archive = tmp_path / "D2Buddy-macOS.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", app, archive], check=True)
     replace_output(app, target / "D2Buddy.app")
