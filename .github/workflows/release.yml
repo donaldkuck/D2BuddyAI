@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: D2Buddy-Windows-portable.zip
+          - os: macos-latest
+            asset: D2Buddy-macOS.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Repair incomplete cached Sherpa-ONNX libraries
+        shell: bash
+        run: |
+          if [ -d target/sherpa-onnx-prebuilt ] && ! find target/sherpa-onnx-prebuilt -type f -name '*sherpa-onnx-c-api*' -size +0c -print -quit | grep -q .; then
+            rm -rf target/sherpa-onnx-prebuilt
+          fi
+
+      - name: Build Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\scripts\build-overlay.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release -p d2buddy-app --features voice-local
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/package_windows.py
+
+      - name: Build macOS package
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --release -p d2buddy-app --features voice-local
+          python3 scripts/package_macos.py
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: target/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -lh dist
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            case "$TAG" in
+              *-*) prerelease="--prerelease" ;;
+              *) prerelease="" ;;
+            esac
+            gh release create "$TAG" --title "D2Buddy AI $TAG" --generate-notes $prerelease
+          fi
+          gh release upload "$TAG" dist/*.zip --clobber

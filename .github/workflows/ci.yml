@@ -55,10 +55,18 @@ jobs:
       - name: Test match replays, vision and local mock endpoint
         run: cargo test -p d2buddy-app -p d2buddy-vision --features d2buddy-app/voice-vision,d2buddy-app/replay
 
-      - name: Build and smoke test Windows text coach
+      - name: Repair incomplete cached Sherpa-ONNX libraries
+        shell: bash
+        run: |
+          # The build script trusts any existing lib directory, even if restored cache omitted its native files.
+          if [ -d target/sherpa-onnx-prebuilt ] && ! find target/sherpa-onnx-prebuilt -type f -name '*sherpa-onnx-c-api*' -size +0c -print -quit | grep -q .; then
+            rm -rf target/sherpa-onnx-prebuilt
+          fi
+
+      - name: Build and smoke test Windows desktop
         if: runner.os == 'Windows'
         run: |
-          cargo build --locked --release -p d2buddy-app
+          cargo build --locked --release -p d2buddy-app --features voice-local
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/package_windows.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -75,7 +83,7 @@ jobs:
       - name: Package macOS desktop
         if: runner.os == 'macOS'
         run: |
-          cargo build --locked --release -p d2buddy-app
+          cargo build --locked --release -p d2buddy-app --features voice-local
           python3 scripts/package_macos.py
           python3 scripts/package_macos.py
 
@@ -86,16 +94,8 @@ jobs:
           path: target/D2Buddy-macOS.zip
           if-no-files-found: error
 
-      - name: Repair incomplete cached Sherpa-ONNX libraries
-        shell: bash
-        run: |
-          # The build script trusts any existing lib directory, even if restored cache omitted its native files.
-          if [ -d target/sherpa-onnx-prebuilt ] && ! find target/sherpa-onnx-prebuilt -type f -name '*sherpa-onnx-c-api*' -size +0c -print -quit | grep -q .; then
-            rm -rf target/sherpa-onnx-prebuilt
-          fi
-
       - name: Build release binary with voice, vision and replays
-        run: cargo build --release -p d2buddy-app --features voice-local,voice-vision,replay
+        run: cargo build --locked --release -p d2buddy-app --features voice-local,voice-vision,replay
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
