@@ -67,6 +67,7 @@ pub(crate) fn apply_desktop_defaults(cfg: &mut crate::AppConfig) {
             cfg.practice_path = Some(data_dir().join("practice.toml"));
         }
         cfg.auto_dashboard = true;
+        crate::settings::apply(cfg);
     }
 }
 
@@ -77,6 +78,54 @@ pub(crate) fn effective_practice_path(cfg: &crate::AppConfig) -> Option<PathBuf>
         .or_else(|| {
             desktop_active().then(|| data_dir().join("practice.toml"))
         })
+}
+
+const VOICE_MODEL_MARKERS: &[&str] = &[
+    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+    "silero_vad.onnx",
+    "kokoro-multi-lang-v1_1/model.onnx",
+];
+
+fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dir_size(&path),
+                Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |m| m.len()),
+                _ => 0,
+            }
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// 本地语音模型状态与占用：ready / incomplete / missing。
+pub(crate) fn voice_models_state() -> (&'static str, u64) {
+    let dir = data_dir().join("models");
+    let ready = VOICE_MODEL_MARKERS
+        .iter()
+        .all(|marker| dir.join(marker).is_file());
+    let state = if ready {
+        "ready"
+    } else if dir.exists() {
+        "incomplete"
+    } else {
+        "missing"
+    };
+    (state, dir_size(&dir))
+}
+
+pub(crate) fn remove_voice_models() -> std::io::Result<u64> {
+    let dir = data_dir().join("models");
+    let bytes = dir_size(&dir);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn open_path(path: &Path) -> std::io::Result<()> {

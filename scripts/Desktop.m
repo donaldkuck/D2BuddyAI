@@ -3,6 +3,7 @@
 
 @interface Desktop : NSObject <NSApplicationDelegate> {
     NSWindow *window;
+    NSWindow *settingsWindow;
     NSTextView *output;
     NSButton *setup, *check, *start, *voice;
     NSTask *worker, *statusTask;
@@ -10,6 +11,33 @@
     NSString *currentMode;
 }
 @end
+
+static NSTextField *MakeLabel(NSView *view, NSString *text, CGFloat y) {
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.frame = NSMakeRect(24, y, 150, 24);
+    label.font = [NSFont systemFontOfSize:13];
+    [view addSubview:label];
+    return label;
+}
+
+static NSPopUpButton *MakePopup(NSView *view, NSArray<NSString *> *items, NSInteger tag,
+                                CGFloat y, NSInteger selected) {
+    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(180, y-2, 330, 28)
+                                                       pullsDown:NO];
+    [popup addItemsWithTitles:items];
+    popup.tag = tag;
+    if (selected >= 0 && selected < (NSInteger)items.count) [popup selectItemAtIndex:selected];
+    [view addSubview:popup];
+    return popup;
+}
+
+static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *value) {
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(180, y-2, 330, 26)];
+    field.tag = tag;
+    field.stringValue = value ?: @"";
+    [view addSubview:field];
+    return field;
+}
 
 @implementation Desktop
 - (void)log:(NSString *)text {
@@ -21,38 +49,39 @@
     [output scrollToEndOfDocument:nil];
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,630,520)
+    window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,630,560)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.title = @"D2Buddy AI · 本地文字教练";
     NSTextField *title = [NSTextField labelWithString:@"连接 Dota 2"];
     title.font = [NSFont systemFontOfSize:23 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(24,474,580,34);
+    title.frame = NSMakeRect(24,514,580,34);
     [window.contentView addSubview:title];
     NSTextField *help = [NSTextField wrappingLabelWithString:
         @"首次使用请完全退出 Steam 和 Dota 2，再点「一键配置」。\n应用会安装连接配置、自动识别当前 Steam 账号，并在修改前备份原文件。"];
-    help.frame = NSMakeRect(24,424,585,46);
+    help.frame = NSMakeRect(24,464,585,46);
     help.font = [NSFont systemFontOfSize:14];
     [window.contentView addSubview:help];
     NSArray *titles = @[@"一键配置",@"检查连接",@"启动教练",@"成长看板",
                         @"下一件装备",@"发育还是跟团",@"显示 / 隐藏面板",@"赛后复盘",
-                        @"复制启动选项",@"导出诊断包",@"检查更新",@"语音教练"];
-    for (NSInteger i=0; i<titles.count; i++) {
+                        @"复制启动选项",@"导出诊断包",@"检查更新",@"语音教练",@"设置"];
+    NSArray *order = @[@0,@1,@2,@11, @4,@5,@6,@7, @3,@9,@10,@12, @8];
+    CGFloat tops[4] = {414,122,72,22};
+    for (NSInteger pos=0; pos<order.count; pos++) {
+        NSInteger i = [order[pos] integerValue];
         NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(click:)];
         button.tag = i;
-        NSInteger row = i / 4;
-        NSInteger top = row==0 ? 372 : row==1 ? 84 : 32;
-        button.frame = NSMakeRect(18+(i%4)*148,top,142,38);
+        button.frame = NSMakeRect(18+(pos%4)*148,tops[pos/4],142,38);
         [window.contentView addSubview:button];
         if (i==0) setup=button;
         if (i==1) check=button;
         if (i==2) start=button;
         if (i==11) voice=button;
     }
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(18,134,594,226)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(18,170,594,232)];
     scroll.hasVerticalScroller = YES;
-    output = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,574,226)];
+    output = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,574,232)];
     output.editable = NO;
     output.verticallyResizable = YES;
     output.autoresizingMask = NSViewWidthSizable;
@@ -69,6 +98,24 @@
     [window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self refreshStatus];
+}
+- (NSString *)runCapture:(NSArray<NSString *> *)arguments {
+    NSURL *root = NSBundle.mainBundle.resourceURL;
+    NSTask *task = [NSTask new];
+    task.executableURL = [root URLByAppendingPathComponent:@"d2buddy-ai"];
+    task.currentDirectoryURL = root;
+    task.arguments = arguments;
+    NSMutableDictionary *env = NSProcessInfo.processInfo.environment.mutableCopy;
+    env[@"D2BUDDY_DESKTOP"] = @"1";
+    task.environment = env;
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = task.standardError = pipe;
+    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) return nil;
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 - (void)refreshStatus {
     if (statusTask && statusTask.running) return;
@@ -177,6 +224,172 @@
         });
     });
 }
+- (void)openSettings:(id)sender {
+    if (worker) { [self log:@"请先停止当前教练或操作。\n"]; return; }
+    NSString *text = [self runCapture:@[@"--settings-get"]];
+    if (!text) { [self log:@"无法读取设置，请检查应用是否完整。\n"]; return; }
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location != NSNotFound && eq.location > 0)
+            values[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location+1];
+    }
+    if (settingsWindow) {
+        [settingsWindow orderOut:nil];
+        [settingsWindow close];
+        settingsWindow = nil;
+    }
+    settingsWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,540,500)
+        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
+        backing:NSBackingStoreBuffered defer:NO];
+    settingsWindow.releasedWhenClosed = NO;
+    settingsWindow.title = @"D2Buddy AI · 设置";
+    NSView *v = settingsWindow.contentView;
+    NSTextField *title = [NSTextField labelWithString:@"教练设置"];
+    title.font = [NSFont systemFontOfSize:21 weight:NSFontWeightSemibold];
+    title.frame = NSMakeRect(24,452,490,30);
+    [v addSubview:title];
+    CGFloat y = 414;
+    MakeLabel(v, @"教练模式", y);
+    MakePopup(v, @[@"大局（默认）", @"细节（更多对线提醒）"], 101, y,
+              [values[@"coach_mode"] isEqualToString:@"detailed"] ? 1 : 0);
+    y -= 38;
+    MakeLabel(v, @"游戏模式", y);
+    NSArray *gameCodes = @[@"auto",@"ranked",@"allpick",@"turbo"];
+    NSArray *gameTitles = @[@"自动识别",@"排位",@"普通匹配",@"极速"];
+    NSInteger gameIndex = [gameCodes indexOfObject:values[@"game_mode"] ?: @""];
+    if (gameIndex == NSNotFound) gameIndex = 0;
+    MakePopup(v, gameTitles, 102, y, gameIndex);
+    y -= 38;
+    MakeLabel(v, @"段位参考", y);
+    NSArray *bracketTitles = @[@"不设置（全部段位）",@"1 先锋",@"2 卫士",@"3 骑士",@"4 尊享",@"5 传说",@"6 万古",@"7 超凡",@"8 冠绝"];
+    NSInteger bracketIndex = MIN(MAX([values[@"stats_bracket"] integerValue], 0), 8);
+    MakePopup(v, bracketTitles, 103, y, bracketIndex);
+    y -= 38;
+    MakeLabel(v, @"语音触发", y);
+    MakePopup(v, @[@"自由麦（VAD 过滤）", @"唤醒词 + 对话窗口"], 104, y,
+              [values[@"voice_trigger_mode"] isEqualToString:@"wake_word"] ? 1 : 0);
+    y -= 38;
+    MakeLabel(v, @"唤醒词", y);
+    MakeInput(v, 105, y, values[@"wake_word"] ?: @"小布丁");
+    y -= 38;
+    MakeLabel(v, @"追问窗口（秒，5–60）", y);
+    MakeInput(v, 106, y, values[@"voice_followup_sec"] ?: @"18");
+    y -= 38;
+    MakeLabel(v, @"句末静音（毫秒，250–1500）", y);
+    MakeInput(v, 107, y, values[@"voice_endpoint_ms"] ?: @"360");
+    NSButton *autoBoard = [NSButton checkboxWithTitle:@"保存对局后自动更新成长看板" target:nil action:nil];
+    autoBoard.frame = NSMakeRect(180,142,330,24);
+    autoBoard.tag = 108;
+    autoBoard.state = [values[@"auto_dashboard"] isEqualToString:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
+    [v addSubview:autoBoard];
+    NSButton *barge = [NSButton checkboxWithTitle:@"允许说话打断当前播报" target:nil action:nil];
+    barge.frame = NSMakeRect(180,114,330,24);
+    barge.tag = 109;
+    barge.state = [values[@"voice_barge_in"] isEqualToString:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
+    [v addSubview:barge];
+    MakeLabel(v, @"语音模型", 80);
+    NSTextField *modelStatus = [NSTextField wrappingLabelWithString:@""];
+    modelStatus.frame = NSMakeRect(180,72,330,34);
+    modelStatus.font = [NSFont systemFontOfSize:12];
+    modelStatus.textColor = [NSColor secondaryLabelColor];
+    modelStatus.tag = 110;
+    NSString *state = values[@"voice_models_status"] ?: @"missing";
+    NSInteger mb = [values[@"voice_models_mb"] integerValue];
+    if ([state isEqualToString:@"ready"]) {
+        modelStatus.stringValue = [NSString stringWithFormat:@"已就绪（占用约 %ld MB）", (long)mb];
+    } else if ([state isEqualToString:@"incomplete"]) {
+        modelStatus.stringValue = @"下载不完整，点击「语音教练」可继续或重新下载";
+    } else {
+        modelStatus.stringValue = @"未下载，首次点击「语音教练」会自动下载";
+    }
+    [v addSubview:modelStatus];
+    NSButton *remove = [NSButton buttonWithTitle:@"清理语音模型" target:self action:@selector(deleteVoiceModels:)];
+    remove.frame = NSMakeRect(390,24,120,32);
+    remove.enabled = ![state isEqualToString:@"missing"];
+    [v addSubview:remove];
+    NSButton *save = [NSButton buttonWithTitle:@"保存" target:self action:@selector(saveSettings:)];
+    save.frame = NSMakeRect(24,24,100,32);
+    [v addSubview:save];
+    NSButton *cancel = [NSButton buttonWithTitle:@"取消" target:self action:@selector(closeSettings:)];
+    cancel.frame = NSMakeRect(132,24,80,32);
+    [v addSubview:cancel];
+    [settingsWindow center];
+    [settingsWindow makeKeyAndOrderFront:nil];
+}
+- (void)closeSettings:(id)sender {
+    if (settingsWindow) {
+        [settingsWindow orderOut:nil];
+        [settingsWindow close];
+        settingsWindow = nil;
+    }
+}
+- (void)saveSettings:(id)sender {
+    NSView *v = settingsWindow.contentView;
+    NSPopUpButton *coach = (NSPopUpButton *)[v viewWithTag:101];
+    NSPopUpButton *game = (NSPopUpButton *)[v viewWithTag:102];
+    NSPopUpButton *bracket = (NSPopUpButton *)[v viewWithTag:103];
+    NSPopUpButton *trigger = (NSPopUpButton *)[v viewWithTag:104];
+    NSTextField *wake = (NSTextField *)[v viewWithTag:105];
+    NSTextField *follow = (NSTextField *)[v viewWithTag:106];
+    NSTextField *endpoint = (NSTextField *)[v viewWithTag:107];
+    NSButton *autoBoard = (NSButton *)[v viewWithTag:108];
+    NSButton *barge = (NSButton *)[v viewWithTag:109];
+    NSString *wakeWord = [wake.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!wakeWord.length || wakeWord.length > 24) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"唤醒词无效";
+        alert.informativeText = @"请填写 1 到 24 个字符的唤醒词，例如「小布丁」。";
+        [alert runModal];
+        return;
+    }
+    NSCharacterSet *space = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSInteger followSec = [[follow.stringValue stringByTrimmingCharactersInSet:space] integerValue];
+    if (followSec < 5 || followSec > 60) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"追问窗口无效";
+        alert.informativeText = @"请输入 5 到 60 之间的整数秒。";
+        [alert runModal];
+        return;
+    }
+    NSInteger endpointMs = [[endpoint.stringValue stringByTrimmingCharactersInSet:space] integerValue];
+    if (endpointMs < 250 || endpointMs > 1500) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"句末静音无效";
+        alert.informativeText = @"请输入 250 到 1500 之间的整数毫秒。";
+        [alert runModal];
+        return;
+    }
+    NSArray *gameCodes = @[@"auto",@"ranked",@"allpick",@"turbo"];
+    NSString *coachValue = coach.indexOfSelectedItem == 0 ? @"macro" : @"detailed";
+    NSString *gameValue = gameCodes[(NSUInteger)game.indexOfSelectedItem];
+    NSString *triggerValue = trigger.indexOfSelectedItem == 0 ? @"open_mic_vad" : @"wake_word";
+    NSArray *args = @[
+        @"--settings-set", [@"coach_mode=" stringByAppendingString:coachValue],
+        @"--settings-set", [@"game_mode=" stringByAppendingString:gameValue],
+        @"--settings-set", [@"stats_bracket=" stringByAppendingFormat:@"%ld", (long)bracket.indexOfSelectedItem],
+        @"--settings-set", [@"auto_dashboard=" stringByAppendingString:(autoBoard.state == NSControlStateValueOn ? @"1" : @"0")],
+        @"--settings-set", [@"voice_trigger_mode=" stringByAppendingString:triggerValue],
+        @"--settings-set", [@"wake_word=" stringByAppendingString:wakeWord],
+        @"--settings-set", [@"voice_followup_sec=" stringByAppendingFormat:@"%ld", (long)followSec],
+        @"--settings-set", [@"voice_endpoint_ms=" stringByAppendingFormat:@"%ld", (long)endpointMs],
+        @"--settings-set", [@"voice_barge_in=" stringByAppendingString:(barge.state == NSControlStateValueOn ? @"1" : @"0")]
+    ];
+    [self closeSettings:nil];
+    [self runWorker:args mode:@"settings"];
+}
+- (void)deleteVoiceModels:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"清理已下载的语音模型？";
+    alert.informativeText = @"会删除用户数据目录中的本地模型。下次使用语音教练时需要重新下载。";
+    [alert addButtonWithTitle:@"删除"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert beginSheetModalForWindow:settingsWindow completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn) return;
+        [self closeSettings:nil];
+        [self runWorker:@[@"--voice-models-remove"] mode:@"models"];
+    }];
+}
 - (void)click:(NSButton *)button {
     NSInteger tag = button.tag;
     if (tag==1) {
@@ -187,6 +400,11 @@
         [NSPasteboard.generalPasteboard clearContents];
         [NSPasteboard.generalPasteboard setString:@"-gamestateintegration" forType:NSPasteboardTypeString];
         [self log:@"已复制启动选项。请保留已有的选项。\n"];
+        return;
+    }
+    if (tag==12) {
+        if (worker) { [self log:@"请先停止当前教练或操作。\n"]; return; }
+        [self openSettings:button];
         return;
     }
     if (tag>=4 && tag<=7) {

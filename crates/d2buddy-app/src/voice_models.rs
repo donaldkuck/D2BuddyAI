@@ -1,17 +1,28 @@
 //! 可选下载本地语音模型，不随桌面安装包分发。只在 --voice-setup 或 --desktop-voice 时联网。
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
-use std::{fs, path::Path, time::{Duration, Instant}};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::io::AsyncWriteExt;
 
+#[derive(Clone, Copy)]
 struct Asset {
     title: &'static str,
     filename: &'static str,
     url: &'static str,
     root: Option<&'static str>,
     marker: &'static str,
-    size: &'static str,
+    size: u64,
+    extracted: u64,
+    sha256: &'static str,
 }
+
+const MIB: u64 = 1024 * 1024;
 
 const ASSETS: &[Asset] = &[
     Asset {
@@ -20,7 +31,9 @@ const ASSETS: &[Asset] = &[
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
         root: Some("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"),
         marker: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
-        size: "约 170 MB",
+        size: 163_002_883,
+        extracted: 260_000_000,
+        sha256: "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
     },
     Asset {
         title: "Silero 人声检测",
@@ -28,7 +41,9 @@ const ASSETS: &[Asset] = &[
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
         root: None,
         marker: "silero_vad.onnx",
-        size: "约 0.6 MB",
+        size: 643_854,
+        extracted: 0,
+        sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
     },
     Asset {
         title: "Kokoro 中文语音合成",
@@ -36,7 +51,9 @@ const ASSETS: &[Asset] = &[
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2",
         root: Some("kokoro-multi-lang-v1_1"),
         marker: "kokoro-multi-lang-v1_1/model.onnx",
-        size: "约 330 MB",
+        size: 364_855_331,
+        extracted: 450_000_000,
+        sha256: "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
     },
 ];
 
@@ -51,42 +68,208 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn download(url: &str, path: &Path) -> Result<()> {
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("打开 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; MIB as usize];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let bytes: &[u8] = digest.as_ref();
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut out, "{byte:02x}").expect("writing hex to string");
+    }
+    Ok(out)
+}
+
+fn verify_asset(path: &Path, asset: &Asset) -> Result<()> {
+    let size = fs::metadata(path)
+        .with_context(|| format!("读取下载文件大小失败：{}", path.display()))?
+        .len();
+    if size != asset.size {
+        bail!(
+            "文件大小不符（实际 {} 字节，应为 {} 字节）",
+            size,
+            asset.size
+        );
+    }
+    let actual = sha256_file(path)?;
+    if actual != asset.sha256 {
+        bail!(
+            "SHA-256 校验失败（实际 {actual}，应为 {}）",
+            asset.sha256
+        );
+    }
+    Ok(())
+}
+
+fn parse_free_kb(text: &str) -> Option<u64> {
+    let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    fields.get(3)?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+#[cfg(unix)]
+fn available_space(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_free_kb(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(windows)]
+fn available_space(path: &Path) -> Option<u64> {
+    let escaped = path.display().to_string().replace('\'', "''");
+    let script = format!(
+        "[System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot('{escaped}')).AvailableFreeSpace"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn check_space(models_dir: &Path) -> Result<()> {
+    let needed: u64 = ASSETS
+        .iter()
+        .filter(|asset| !models_dir.join(asset.marker).is_file())
+        .map(|asset| {
+            let part = models_dir
+                .join("_downloads")
+                .join(asset.filename)
+                .with_extension("part");
+            let partial = fs::metadata(&part).map_or(0, |m| m.len());
+            let remaining_download = asset.size.saturating_sub(partial);
+            remaining_download + asset.extracted
+        })
+        .sum::<u64>();
+    if needed == 0 {
+        return Ok(());
+    }
+    let needed = needed.saturating_add(64 * MIB);
+    let Some(free) = available_space(models_dir) else {
+        return Ok(());
+    };
+    if free < needed {
+        bail!(
+            "磁盘空间不足：下载和解压语音模型约需 {} MB，当前可用 {} MB。请清理磁盘后重试。",
+            needed.div_ceil(MIB),
+            free / MIB
+        );
+    }
+    println!(
+        "[voice-setup] 磁盘可用 {} MB，本次下载和解压约需 {} MB",
+        free / MIB,
+        needed.div_ceil(MIB)
+    );
+    Ok(())
+}
+
+async fn send_download(client: &reqwest::Client, url: &str, start: u64) -> Result<reqwest::Response> {
+    let mut request = client.get(url);
+    if start > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
+    }
+    request
+        .send()
+        .await
+        .with_context(|| format!("连接下载地址失败 {url}"))
+}
+
+async fn download(url: &str, path: &Path, expected_size: u64) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let part = path.with_extension("part");
+    let existing = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+    if existing == expected_size && expected_size > 0 {
+        tokio::fs::rename(&part, path).await?;
+        println!("[voice-setup] 发现已下载完成的临时文件，跳过重复下载");
+        return Ok(());
+    }
+    let existing = if existing > expected_size {
+        let _ = tokio::fs::remove_file(&part).await;
+        0
+    } else {
+        existing
+    };
     let client = reqwest::Client::builder()
         .user_agent(format!("D2BuddyAI/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .build()?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("连接下载地址失败 {url}"))?
+    let mut response = send_download(&client, url, existing).await?;
+    if existing > 0 && response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        println!("[voice-setup] 续传位置已失效，重新下载");
+        let _ = tokio::fs::remove_file(&part).await;
+        response = send_download(&client, url, 0).await?;
+    }
+    let append = existing > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let resume_from = if append {
+        existing
+    } else {
+        0
+    };
+    let response = response
         .error_for_status()
         .with_context(|| format!("下载失败 {url}"))?;
-    let total = response.content_length();
+    let total = response
+        .content_length()
+        .map(|remaining| remaining.saturating_add(resume_from));
+    if existing > 0 && !append {
+        println!("[voice-setup] 服务端未提供续传，改为从头下载");
+    } else if append {
+        println!(
+            "[voice-setup] 从 {:.1} MB 处继续下载",
+            resume_from as f64 / MIB as f64
+        );
+    }
     let mut stream = response.bytes_stream();
-    let mut file = tokio::fs::File::create(&part).await?;
-    let mut received = 0u64;
+    let mut file = if append {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .await?
+    } else {
+        tokio::fs::File::create(&part).await?
+    };
+    let mut received = resume_from;
     let mut shown = Instant::now() - Duration::from_secs(10);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("下载中途断开")?;
+        let chunk = chunk.context("下载中途断开，可重试以续传")?;
         file.write_all(&chunk).await?;
         received += chunk.len() as u64;
         if shown.elapsed() >= Duration::from_secs(3) {
             match total {
                 Some(total) if total > 0 => println!(
                     "[voice-setup] 已下载 {:.1} / {:.1} MB（{}%）",
-                    received as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0,
+                    received as f64 / MIB as f64,
+                    total as f64 / MIB as f64,
                     received.saturating_mul(100) / total
                 ),
                 _ => println!(
                     "[voice-setup] 已下载 {:.1} MB",
-                    received as f64 / 1_048_576.0
+                    received as f64 / MIB as f64
                 ),
             }
             shown = Instant::now();
@@ -99,15 +282,45 @@ async fn download(url: &str, path: &Path) -> Result<()> {
     println!(
         "[voice-setup] 下载完成：{}（{:.1} MB）",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("模型"),
-        received as f64 / 1_048_576.0
+        received as f64 / MIB as f64
     );
     Ok(())
 }
 
-/// 检查并补齐本地语音所需模型。已存在的模型直接跳过。
+async fn ensure_download(asset: &Asset, path: &Path) -> Result<()> {
+    let asset = *asset;
+    if let Ok(meta) = tokio::fs::metadata(path).await {
+        if meta.len() == asset.size {
+            let src = path.to_path_buf();
+            if tokio::task::spawn_blocking(move || verify_asset(&src, &asset))
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
+                .is_ok()
+            {
+                println!("[voice-setup] 复用已校验的下载：{}", asset.title);
+                return Ok(());
+            }
+        }
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    download(asset.url, path, asset.size).await?;
+    let src = path.to_path_buf();
+    let verified = tokio::task::spawn_blocking(move || verify_asset(&src, &asset))
+        .await
+        .unwrap_or_else(|e| Err(e.into()));
+    if let Err(e) = verified {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(e).with_context(|| format!("{} 校验失败，已删除文件，请重试", asset.title));
+    }
+    println!("[voice-setup] 文件校验通过：{}", asset.title);
+    Ok(())
+}
+
+/// 检查并补齐本地语音所需模型。已存在的模型直接跳过；断开后重试可续传。
 pub(crate) async fn ensure(models_dir: &Path) -> Result<()> {
     fs::create_dir_all(models_dir)
         .with_context(|| format!("创建模型目录 {}", models_dir.display()))?;
+    check_space(models_dir)?;
     for asset in ASSETS {
         let marker = models_dir.join(asset.marker);
         if marker.is_file() {
@@ -115,31 +328,30 @@ pub(crate) async fn ensure(models_dir: &Path) -> Result<()> {
             continue;
         }
         println!(
-            "[voice-setup] 下载 {}（{}）：{}",
-            asset.title, asset.size, asset.url
+            "[voice-setup] 准备 {}（下载 {:.0} MB）：{}",
+            asset.title,
+            asset.size as f64 / MIB as f64,
+            asset.url
         );
-        let archive = if let Some(root) = asset.root {
+        if let Some(root) = asset.root {
             let downloads = models_dir.join("_downloads");
             tokio::fs::create_dir_all(&downloads).await?;
-            let path = downloads.join(asset.filename);
-            download(asset.url, &path).await?;
+            let archive = downloads.join(asset.filename);
+            ensure_download(asset, &archive).await?;
             let dir = models_dir.join(root);
             if dir.exists() {
                 let _ = fs::remove_dir_all(&dir);
             }
-            let src = path.clone();
+            let src = archive.clone();
             let dest = models_dir.to_path_buf();
             tokio::task::spawn_blocking(move || extract(&src, &dest))
                 .await
                 .context("模型解压任务异常")??;
-            let _ = fs::remove_file(&path);
-            Some(path)
+            let _ = fs::remove_file(&archive);
         } else {
             let path = models_dir.join(asset.filename);
-            download(asset.url, &path).await?;
-            None
-        };
-        let _ = archive;
+            ensure_download(asset, &path).await?;
+        }
         if !marker.is_file() {
             bail!("下载完成但未找到 {marker}，请重试", marker = marker.display());
         }
@@ -152,6 +364,19 @@ pub(crate) async fn ensure(models_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asset_for(size: u64, sha256: &'static str) -> Asset {
+        Asset {
+            title: "test",
+            filename: "test.bin",
+            url: "http://127.0.0.1/test",
+            root: None,
+            marker: "test.bin",
+            size,
+            extracted: 0,
+            sha256,
+        }
+    }
 
     #[test]
     fn extracts_bzip2_tar_archive() {
@@ -168,13 +393,69 @@ mod tests {
             header.set_size(data.len() as u64);
             header.set_mode(0o644);
             header.set_cksum();
-            builder.append_data(&mut header, "model-dir/model.onnx", &data[..]).unwrap();
+            builder
+                .append_data(&mut header, "model-dir/model.onnx", &data[..])
+                .unwrap();
             builder.into_inner().unwrap().finish().unwrap();
         }
         let dest = root.join("dest");
         fs::create_dir(&dest).unwrap();
         extract(&archive, &dest).unwrap();
         assert_eq!(fs::read(dest.join("model-dir/model.onnx")).unwrap(), b"model");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sha256_detects_bad_download() {
+        let root = std::env::temp_dir().join(format!("d2buddy-voice-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("model.bin");
+        fs::write(&path, b"abc").unwrap();
+        let good = asset_for(3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        verify_asset(&path, &good).unwrap();
+        let wrong_hash = asset_for(3, "0000");
+        assert!(verify_asset(&path, &wrong_hash).is_err());
+        let wrong_size = asset_for(4, good.sha256);
+        assert!(verify_asset(&path, &wrong_size).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_available_space() {
+        assert_eq!(
+            parse_free_kb("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk 100 40 60 40% /tmp\n"),
+            Some(60 * 1024)
+        );
+        assert_eq!(parse_free_kb(""), None);
+    }
+
+    #[tokio::test]
+    async fn resumes_partial_download_with_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = std::env::temp_dir().join(format!("d2buddy-voice-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("model.bin");
+        let part = path.with_extension("part");
+        fs::write(&part, b"hello ").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let n = socket.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+            assert!(text.contains("range: bytes=6-"), "{text}");
+            socket
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld")
+                .await
+                .unwrap();
+        });
+        download(&format!("http://{addr}/model.bin"), &path, 11).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"hello world");
+        assert!(!part.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

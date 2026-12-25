@@ -28,7 +28,7 @@ cargo run -p d2buddy-app -- --verbose-snapshots
 旧版配置缺少 `data`，请重新生成。自定义端口时，安装和运行都要传相同的 `--port N`。
 详见[本地人机局验证记录](./bot-smoke-test.md)。
 
-## 桌面命令与发布流程
+# 桌面命令与发布流程
 
 ```bash
 # 查看连接状态清单 / 不依赖 Python 生成成长看板 / 导出脱敏诊断包
@@ -38,7 +38,12 @@ cargo run -p d2buddy-app -- --export-diagnostics
 cargo run -p d2buddy-app -- --version
 cargo run -p d2buddy-app -- --check-update
 
-# 可选：下载本地语音模型（约 500 MB）并启动带 GSI 的语音教练
+# 桌面设置（保存在用户数据目录 settings.toml；桌面模式用 D2BUDDY_DESKTOP=1 加载）
+cargo run -p d2buddy-app -- --settings-get
+cargo run -p d2buddy-app -- --settings-set coach_mode=detailed --settings-set stats_bracket=6
+D2BUDDY_DESKTOP=1 cargo run -p d2buddy-app -- --voice-models-remove
+
+# 可选：下载本地语音模型（约 500 MB，可断点续传、预检磁盘、SHA-256 校验）
 cargo run -p d2buddy-app --features voice-local -- --voice-setup
 cargo run -p d2buddy-app --features voice-local -- --desktop-voice
 ```

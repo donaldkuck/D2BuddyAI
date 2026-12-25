@@ -243,6 +243,11 @@ fn render_bundle(
         "game_mode={}\n",
         cfg.game_mode.as_deref().filter(|s| !s.is_empty()).unwrap_or("auto")
     ));
+    out.push_str(&format!(
+        "stats_bracket={}\n",
+        cfg.stats_bracket
+            .map_or_else(|| "auto".into(), |n| n.to_string())
+    ));
     out.push_str(&format!("auto_dashboard={}\n", cfg.auto_dashboard));
     out.push_str(&format!("llm_provider={}\n", cfg.llm.provider));
     out.push_str(&format!("llm_model={}\n", cfg.llm.model));

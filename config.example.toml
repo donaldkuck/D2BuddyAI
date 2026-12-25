@@ -1,4 +1,5 @@
 # D2Buddy AI 配置模板 —— 复制为 config.toml 后按需修改。
+# 桌面版窗口「设置」保存在用户数据目录的 settings.toml，并在启动时覆盖同名选项，不改写本文件。
 # 工作区根目录已提供 data/meta_current.json（sync_meta.py + sync_stats.py 生成的
 # 当前版本静态常识 + OpenDota 动态统计）。
 # 同目录的可选 pro_lanes.json 由 scripts/sync_pro.py 生成，启用条件见 docs/pro-lanes.md。

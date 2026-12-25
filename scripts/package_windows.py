@@ -60,6 +60,36 @@ def verify_desktop_features(exe, cwd, base_env, profile):
                            stdout=subprocess.PIPE, timeout=30, check=True)
     if "已就绪".encode() not in voice.stdout:
         raise RuntimeError("Packaged voice setup path is unavailable")
+    settings = subprocess.run([exe, "--settings-get"], cwd=cwd, env=env,
+                              stdout=subprocess.PIPE, timeout=30, check=True)
+    if b"voice_models_status=ready" not in settings.stdout or b"coach_mode=macro" not in settings.stdout:
+        raise RuntimeError("Packaged settings read failed")
+    save = subprocess.run(
+        [exe, "--settings-set", "coach_mode=detailed", "--settings-set", "stats_bracket=6",
+         "--settings-set", "auto_dashboard=0", "--settings-set", "voice_trigger_mode=wake_word",
+         "--settings-set", "wake_word=hey buddy"],
+        cwd=cwd, env=env, stdout=subprocess.PIPE, timeout=30, check=True,
+    )
+    if "已保存".encode() not in save.stdout:
+        raise RuntimeError("Packaged settings save failed")
+    settings = subprocess.run([exe, "--settings-get"], cwd=cwd, env=env,
+                              stdout=subprocess.PIPE, timeout=30, check=True)
+    for expected in (b"coach_mode=detailed", b"stats_bracket=6", b"auto_dashboard=0",
+                     b"voice_trigger_mode=wake_word", "wake_word=hey buddy".encode()):
+        if expected not in settings.stdout:
+            raise RuntimeError(f"Saved desktop setting missing: {expected!r}")
+    invalid = subprocess.run([exe, "--settings-set", "stats_bracket=9"], cwd=cwd, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if invalid.returncode == 0:
+        raise RuntimeError("Invalid desktop setting was accepted")
+    remove = subprocess.run([exe, "--voice-models-remove"], cwd=cwd, env=env,
+                            stdout=subprocess.PIPE, timeout=30, check=True)
+    if "已删除".encode() not in remove.stdout:
+        raise RuntimeError("Packaged voice model removal failed")
+    settings = subprocess.run([exe, "--settings-get"], cwd=cwd, env=env,
+                              stdout=subprocess.PIPE, timeout=30, check=True)
+    if b"voice_models_status=missing" not in settings.stdout:
+        raise RuntimeError("Voice models still reported after removal")
 
 
 def replace_output(source, destination):
