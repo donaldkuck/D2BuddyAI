@@ -10,6 +10,31 @@ DATA = ("meta_current.json", "hero_guides.json", "pro_lanes.json",
         "pro_rotations.json", "pro_fights.json", "item_names.tsv")
 
 
+def replace_output(source, destination):
+    """Publish a verified build, replacing any previous output cleanly."""
+    backup = destination.with_name(f"{destination.name}.old")
+    if backup.is_dir():
+        shutil.rmtree(backup)
+    elif backup.exists():
+        backup.unlink()
+    if destination.exists():
+        destination.rename(backup)
+    try:
+        shutil.move(str(source), str(destination))
+    except BaseException:
+        if destination.is_dir():
+            shutil.rmtree(destination)
+        elif destination.exists():
+            destination.unlink()
+        if backup.exists():
+            backup.rename(destination)
+        raise
+    if backup.is_dir():
+        shutil.rmtree(backup)
+    elif backup.exists():
+        backup.unlink()
+
+
 def stage(dest, app, overlay):
     dest.mkdir()
     (dest / "data").mkdir()
@@ -76,4 +101,8 @@ if __name__ == "__main__":
         test.unlink()
         verify(dest / "app")
         (dest / "sample.jsonl").unlink()
-        shutil.copytree(dest, target / "windows-portable")
+        archive = Path(tmp) / "D2Buddy-Windows-portable.zip"
+        shutil.make_archive(str(archive.with_suffix("")), "zip",
+                            root_dir=dest.parent, base_dir=dest.name)
+        replace_output(dest, target / "windows-portable")
+        replace_output(archive, target / archive.name)
