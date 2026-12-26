@@ -80,11 +80,22 @@ pub(crate) fn effective_practice_path(cfg: &crate::AppConfig) -> Option<PathBuf>
         })
 }
 
-const VOICE_MODEL_MARKERS: &[&str] = &[
+const CORE_MODEL_MARKERS: &[&str] = &[
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
     "silero_vad.onnx",
     "kokoro-multi-lang-v1_1/model.onnx",
 ];
+const KWS_ZH_MARKER: &str =
+    "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx";
+const KWS_EN_MARKER: &str =
+    "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx";
+
+/// 与语音唤醒检测器使用同一判定：含汉字走中文拼音模型，否则纯英文走英文模型。
+pub(crate) fn wake_word_is_english(word: &str) -> bool {
+    let has_cjk = word.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    let has_ascii = word.chars().any(|c| c.is_ascii_alphabetic());
+    has_ascii && !has_cjk
+}
 
 fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -104,11 +115,16 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 /// 本地语音模型状态与占用：ready / incomplete / missing。
-pub(crate) fn voice_models_state() -> (&'static str, u64) {
+/// `wake_english` 为 Some 时还会检查对应中/英文唤醒词模型。
+pub(crate) fn voice_models_state(wake_english: Option<bool>) -> (&'static str, u64) {
     let dir = data_dir().join("models");
-    let ready = VOICE_MODEL_MARKERS
+    let mut ready = CORE_MODEL_MARKERS
         .iter()
         .all(|marker| dir.join(marker).is_file());
+    if let Some(english) = wake_english {
+        let marker = if english { KWS_EN_MARKER } else { KWS_ZH_MARKER };
+        ready &= dir.join(marker).is_file();
+    }
     let state = if ready {
         "ready"
     } else if dir.exists() {
@@ -117,6 +133,15 @@ pub(crate) fn voice_models_state() -> (&'static str, u64) {
         "missing"
     };
     (state, dir_size(&dir))
+}
+
+pub(crate) fn downloads_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("D2BUDDY_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home_dir()
+        .map(|h| h.join("Downloads"))
+        .unwrap_or_else(|| data_dir().join("downloads"))
 }
 
 pub(crate) fn remove_voice_models() -> std::io::Result<u64> {

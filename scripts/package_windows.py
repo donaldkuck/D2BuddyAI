@@ -29,6 +29,7 @@ def seed_voice_markers(profile):
         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
         "silero_vad.onnx",
         "kokoro-multi-lang-v1_1/model.onnx",
+        "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
     ):
         path = profile / "models" / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,7 +76,8 @@ def verify_desktop_features(exe, cwd, base_env, profile):
     settings = subprocess.run([exe, "--settings-get"], cwd=cwd, env=env,
                               stdout=subprocess.PIPE, timeout=30, check=True)
     for expected in (b"coach_mode=detailed", b"stats_bracket=6", b"auto_dashboard=0",
-                     b"voice_trigger_mode=wake_word", "wake_word=hey buddy".encode()):
+                     b"voice_trigger_mode=wake_word", "wake_word=hey buddy".encode(),
+                     b"voice_models_status=ready"):
         if expected not in settings.stdout:
             raise RuntimeError(f"Saved desktop setting missing: {expected!r}")
     invalid = subprocess.run([exe, "--settings-set", "stats_bracket=9"], cwd=cwd, env=env,

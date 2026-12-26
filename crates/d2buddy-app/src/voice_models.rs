@@ -24,7 +24,7 @@ struct Asset {
 
 const MIB: u64 = 1024 * 1024;
 
-const ASSETS: &[Asset] = &[
+const CORE_ASSETS: &[Asset] = &[
     Asset {
         title: "SenseVoice 中文语音识别",
         filename: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
@@ -56,6 +56,38 @@ const ASSETS: &[Asset] = &[
         sha256: "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
     },
 ];
+
+const KWS_ZH: Asset = Asset {
+    title: "中文唤醒词模型",
+    filename: "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2",
+    root: Some("sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"),
+    marker: "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+    size: 32_654_866,
+    extracted: 45_000_000,
+    sha256: "b2f7c89690dc8ce4c6ed6afeab7cd800c36ad1421fb6b6302b4a4b194cf7f35f",
+};
+
+const KWS_EN: Asset = Asset {
+    title: "英文唤醒词模型",
+    filename: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+    root: Some("sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"),
+    marker: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    size: 17_626_723,
+    extracted: 30_000_000,
+    sha256: "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a",
+};
+
+fn wanted_assets(wake_word: Option<&str>) -> Vec<&'static Asset> {
+    let mut assets: Vec<&'static Asset> = CORE_ASSETS.iter().collect();
+    match wake_word {
+        Some(word) if crate::profile::wake_word_is_english(word) => assets.push(&KWS_EN),
+        Some(_) => assets.push(&KWS_ZH),
+        None => {}
+    }
+    assets
+}
 
 fn extract(archive: &Path, dest: &Path) -> Result<()> {
     let file = fs::File::open(archive)
@@ -150,8 +182,8 @@ fn available_space(_path: &Path) -> Option<u64> {
     None
 }
 
-fn check_space(models_dir: &Path) -> Result<()> {
-    let needed: u64 = ASSETS
+fn check_space(models_dir: &Path, assets: &[&Asset]) -> Result<()> {
+    let needed: u64 = assets
         .iter()
         .filter(|asset| !models_dir.join(asset.marker).is_file())
         .map(|asset| {
@@ -317,11 +349,13 @@ async fn ensure_download(asset: &Asset, path: &Path) -> Result<()> {
 }
 
 /// 检查并补齐本地语音所需模型。已存在的模型直接跳过；断开后重试可续传。
-pub(crate) async fn ensure(models_dir: &Path) -> Result<()> {
+/// `wake_word` 为 Some 时额外准备对应语言的唤醒词模型。
+pub(crate) async fn ensure(models_dir: &Path, wake_word: Option<&str>) -> Result<()> {
     fs::create_dir_all(models_dir)
         .with_context(|| format!("创建模型目录 {}", models_dir.display()))?;
-    check_space(models_dir)?;
-    for asset in ASSETS {
+    let assets = wanted_assets(wake_word);
+    check_space(models_dir, &assets)?;
+    for asset in assets {
         let marker = models_dir.join(asset.marker);
         if marker.is_file() {
             println!("[voice-setup] 已就绪：{}", asset.title);
@@ -419,6 +453,17 @@ mod tests {
         let wrong_size = asset_for(4, good.sha256);
         assert!(verify_asset(&path, &wrong_size).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wanted_assets_include_matching_wake_word_model() {
+        assert_eq!(wanted_assets(None).len(), 3);
+        let zh = wanted_assets(Some("小布丁"));
+        assert_eq!(zh.len(), 4);
+        assert!(zh[3].marker.contains("wenetspeech"));
+        let en = wanted_assets(Some("hey buddy"));
+        assert_eq!(en.len(), 4);
+        assert!(en[3].marker.contains("gigaspeech"));
     }
 
     #[test]

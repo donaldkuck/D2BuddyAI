@@ -429,7 +429,7 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     else if (tag==2) [self runWorker:@[@"--watch-dota"] mode:@"watch"];
     else if (tag==3) [self runWorker:@[@"--dashboard",@"--open"] mode:@"dashboard"];
     else if (tag==9) [self runWorker:@[@"--export-diagnostics"] mode:@"diagnostics"];
-    else if (tag==10) [self runWorker:@[@"--check-update"] mode:@"update"];
+    else if (tag==10) [self runWorker:@[@"--download-update"] mode:@"update"];
     else if (tag==11) [self runWorker:@[@"--desktop-voice"] mode:@"voice"];
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return YES; }

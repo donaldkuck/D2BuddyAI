@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "d2buddy-gsi",
  "d2buddy-meta",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-gsi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-llm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-meta"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-vision"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "d2buddy-voice"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cpal",

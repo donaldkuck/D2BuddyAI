@@ -237,7 +237,7 @@ class Desktop : Form {
         });
         AddButton("检查更新",2,364,delegate {
             if (worker!=null) { Write("请先停止当前教练或操作。"); return; }
-            Run("--check-update","update");
+            Run("--download-update","update");
         });
         AddButton("设置",3,364,delegate {
             if (worker!=null) { Write("请先停止当前教练或操作。"); return; }

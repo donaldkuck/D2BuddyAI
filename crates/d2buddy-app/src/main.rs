@@ -164,6 +164,7 @@ struct Args {
     dashboard_open: bool,
     export_diagnostics: bool,
     check_update: bool,
+    download_update: bool,
     settings_get: bool,
     settings_set: Vec<(String, String)>,
     voice_models_remove: bool,
@@ -226,6 +227,7 @@ fn parse_args() -> Result<Args> {
             "--open" => args.dashboard_open = true,
             "--export-diagnostics" => args.export_diagnostics = true,
             "--check-update" => args.check_update = true,
+            "--download-update" => args.download_update = true,
             "--settings-get" => args.settings_get = true,
             "--voice-models-remove" => args.voice_models_remove = true,
             "--settings-set" => {
@@ -367,7 +369,7 @@ fn parse_args() -> Result<Args> {
             }
             "--play" => args.play = true,
             "-h" | "--help" => {
-                println!("D2Buddy AI {}\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--watch-dota | --gsi-dump DIR | --gsi-replay FILE | --check-gsi | --print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nDESKTOP:\n  --desktop-setup         install GSI cfg and configure Steam launch options\n  --desktop-status        print human-readable setup checklist\n  --dashboard [--open]    rebuild offline growth dashboard without Python\n  --export-diagnostics    write a redacted local diagnostics report\n  --check-update          check GitHub Releases (network)\n  --settings-get          print effective desktop settings as key=value\n  --settings-set KEY=VAL  save a desktop setting (repeatable, e.g. coach_mode=detailed)\n  --voice-models-remove   delete downloaded local voice models (desktop mode only)\n  --version               print application version\n\nLOCAL VOICE (build with --features voice-local):\n  --voice-setup           download optional local speech models on demand\n  --desktop-voice         ensure voice models, then listen with GSI\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n    [--voice-input FILE.wav] [--output-wav LAST.wav]        replay through the listener without a microphone\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  [--tts-backend kokoro|piper|melo] [--tts-speed RATE]\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n\nREPLAY (--features replay):\n  --replay FILE.dem | latest                Offline macro coach, no network or capture\n    --study-lanes                           Export early lane observations as JSON\n\nVISION (live capture or VLM requires --features voice-vision):\n  --vision-test [--vision-input FILE | --vision-save FILE.png] [--vision-provider local_cv|vlm]\n    Analyze one foreground game window or replay a saved frame. VLM sends the image to the configured endpoint.\n", env!("CARGO_PKG_VERSION"));
+                println!("D2Buddy AI {}\n\nUSAGE:\n  d2buddy-ai [--demo] [--config PATH] [--meta PATH] [--port N]\n             [--watch-dota | --gsi-dump DIR | --gsi-replay FILE | --check-gsi | --print-gsi-cfg | --install-gsi-cfg] [--verbose-snapshots]\n\nDESKTOP:\n  --desktop-setup         install GSI cfg and configure Steam launch options\n  --desktop-status        print human-readable setup checklist\n  --dashboard [--open]    rebuild offline growth dashboard without Python\n  --export-diagnostics    write a redacted local diagnostics report\n  --check-update          check GitHub Releases (network)\n  --download-update       download and SHA-256 verify the latest package\n  --settings-get          print effective desktop settings as key=value\n  --settings-set KEY=VAL  save a desktop setting (repeatable, e.g. coach_mode=detailed)\n  --voice-models-remove   delete downloaded local voice models (desktop mode only)\n  --version               print application version\n\nLOCAL VOICE (build with --features voice-local):\n  --voice-setup           download optional local speech models on demand\n  --desktop-voice         ensure voice models, then listen with GSI\n  --voice-tts \"TEXT\" [--output-wav PATH] [--play]     offline TTS synth\n  --voice-asr FILE.wav                                  offline ASR transcribe\n  --voice-chat FILE.wav [--output-wav PATH] [--play]    ASR -> LLM stream -> TTS\n  --voice-mic [--voice-mic-seconds N] [--voice-mic-loop N]  mic clip -> chat -> playback\n  --voice-listen [--with-gsi]                               continuous listening (+game events)\n    [--voice-input FILE.wav] [--output-wav LAST.wav]        replay through the listener without a microphone\n  --voice-kws-test FILE.wav                                 test wake-word detection on a wav\n  [--tts-backend kokoro|piper|melo] [--tts-speed RATE]\n  [--models-dir models] [--tts-sid N] [--playback-sink device|null] [--wake-word PHRASE]\n\nREPLAY (--features replay):\n  --replay FILE.dem | latest                Offline macro coach, no network or capture\n    --study-lanes                           Export early lane observations as JSON\n\nVISION (live capture or VLM requires --features voice-vision):\n  --vision-test [--vision-input FILE | --vision-save FILE.png] [--vision-provider local_cv|vlm]\n    Analyze one foreground game window or replay a saved frame. VLM sends the image to the configured endpoint.\n", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}"),
@@ -379,7 +381,7 @@ fn parse_args() -> Result<Args> {
     if args.dashboard_open && !args.dashboard {
         bail!("--open 需要与 --dashboard 一起使用");
     }
-    let utility = args.dashboard || args.desktop_status || args.export_diagnostics || args.check_update || args.voice_setup;
+    let utility = args.dashboard || args.desktop_status || args.export_diagnostics || args.check_update || args.download_update || args.voice_setup;
     let management = utility
         || args.settings_get
         || !args.settings_set.is_empty()
@@ -410,6 +412,7 @@ fn parse_args() -> Result<Args> {
         args.desktop_status,
         args.export_diagnostics,
         args.check_update,
+        args.download_update,
         args.voice_setup,
         args.settings_get,
         !args.settings_set.is_empty(),
@@ -1188,7 +1191,9 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
         }
         if args.voice_setup || args.desktop_voice {
             let dir = local_models_dir(args);
-            voice_models::ensure(&dir).await?;
+            let wake = matches!(config.voice.trigger_mode, d2buddy_voice::TriggerMode::WakeWord)
+                .then(|| resolve_wake_word(config, args.wake_word.as_deref()));
+            voice_models::ensure(&dir, wake.as_deref()).await?;
             if args.voice_setup && !args.desktop_voice {
                 println!("语音模型已就绪。桌面版可点击「语音教练」；命令行可用 --voice-listen --with-gsi。");
                 return Ok(());
@@ -1606,13 +1611,19 @@ async fn run_main() -> Result<()> {
         println!("{}", update::check_message().await);
         return Ok(());
     }
+    if args.download_update {
+        println!("{}", update::download_message().await);
+        return Ok(());
+    }
     if args.settings_get {
         let mut cfg = load_config(args.config.as_deref())?;
         profile::apply_desktop_defaults(&mut cfg);
         for (key, value) in settings::effective_lines(&cfg) {
             println!("{key}={value}");
         }
-        let (state, bytes) = profile::voice_models_state();
+        let wake = (cfg.voice.trigger_mode == d2buddy_voice::TriggerMode::WakeWord)
+            .then(|| profile::wake_word_is_english(&cfg.voice.wake_word));
+        let (state, bytes) = profile::voice_models_state(wake);
         println!("voice_models_status={state}");
         println!("voice_models_mb={}", bytes.div_ceil(1024 * 1024));
         return Ok(());
@@ -1622,7 +1633,7 @@ async fn run_main() -> Result<()> {
             bail!("--voice-models-remove 只能在桌面模式使用（D2BUDDY_DESKTOP=1）");
         }
         let freed = profile::remove_voice_models()?;
-        if freed == 0 && profile::voice_models_state().0 == "missing" {
+        if freed == 0 && profile::voice_models_state(None).0 == "missing" {
             println!("还没有下载语音模型，无需删除。");
         } else {
             println!(

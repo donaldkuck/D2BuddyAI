@@ -76,6 +76,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           ls -lh dist
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             case "$TAG" in
               *-*) prerelease="--prerelease" ;;
@@ -83,4 +84,4 @@ jobs:
             esac
             gh release create "$TAG" --title "D2Buddy AI $TAG" --generate-notes $prerelease
           fi
-          gh release upload "$TAG" dist/*.zip --clobber
+          gh release upload "$TAG" dist/*.zip dist/SHA256SUMS.txt --clobber

@@ -1,6 +1,14 @@
-//! 版本比较与 GitHub Release 检查。只在玩家主动点击时联网。
-use anyhow::{Context, Result};
-use std::time::Duration;
+//! 版本比较、GitHub Release 检查与校验后的更新包下载。只在玩家主动点击时联网。
+use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::Read,
+    path::Path,
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt;
 
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_FEED: &str = "https://github.com/donaldkuck/D2BuddyAI/releases.atom";
@@ -120,6 +128,197 @@ pub(crate) async fn check_message() -> String {
     }
 }
 
+fn current_asset_name() -> Option<&'static str> {
+    if cfg!(target_os = "windows") {
+        Some("D2Buddy-Windows-portable.zip")
+    } else if cfg!(target_os = "macos") {
+        Some("D2Buddy-macOS.zip")
+    } else {
+        None
+    }
+}
+
+fn checksum_for(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let name = name.trim_start_matches('*');
+        if name == filename
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("打开 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let bytes: &[u8] = digest.as_ref();
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut out, "{byte:02x}").expect("writing hex to string");
+    }
+    Ok(out)
+}
+
+async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .with_context(|| format!("连接 {url} 失败"))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("GitHub 返回 {status}");
+    }
+    Ok(response.text().await?)
+}
+
+async fn download_and_verify(
+    client: &reqwest::Client,
+    url: &str,
+    target: &Path,
+    expected_sha256: &str,
+) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let part = target.with_extension("part");
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("连接 {url} 失败"))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("下载更新包失败：GitHub 返回 {status}");
+    }
+    let total = response.content_length();
+    let mut stream = response.bytes_stream();
+    let mut file = tokio::fs::File::create(&part).await?;
+    let mut received = 0u64;
+    let mut shown = Instant::now() - Duration::from_secs(10);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("下载更新包中断，请重试")?;
+        file.write_all(&chunk).await?;
+        received += chunk.len() as u64;
+        if shown.elapsed() >= Duration::from_secs(2) {
+            match total {
+                Some(total) if total > 0 => println!(
+                    "[update] 已下载 {:.1} / {:.1} MB（{}%）",
+                    received as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0,
+                    received.saturating_mul(100) / total
+                ),
+                _ => println!(
+                    "[update] 已下载 {:.1} MB",
+                    received as f64 / 1_048_576.0
+                ),
+            }
+            shown = Instant::now();
+        }
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    let part_for_hash = part.clone();
+    let actual = tokio::task::spawn_blocking(move || sha256_file(&part_for_hash))
+        .await
+        .context("更新包校验任务异常")??;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        let _ = tokio::fs::remove_file(&part).await;
+        bail!("更新包 SHA-256 校验失败，已删除下载文件，请重试或前往发布页手动下载");
+    }
+    if target.exists() {
+        let _ = tokio::fs::remove_file(target).await;
+    }
+    tokio::fs::rename(&part, target).await?;
+    println!(
+        "[update] 更新包已通过 SHA-256 校验：{}（{:.1} MB）",
+        target.display(),
+        received as f64 / 1_048_576.0
+    );
+    Ok(())
+}
+
+async fn try_download_update() -> Result<String> {
+    let Some(release) = fetch_latest().await? else {
+        bail!("更新服务没有可用版本");
+    };
+    let is_newer = parse_version(CURRENT_VERSION)
+        .zip(parse_version(&release.tag))
+        .is_some_and(|(current, remote)| newer(&remote, &current));
+    if !is_newer {
+        return Ok(format!("当前已是最新版本（v{CURRENT_VERSION}）。"));
+    }
+    let Some(asset) = current_asset_name() else {
+        return Ok(format!(
+            "发现新版本 {}，当前平台请在发布页下载：{}",
+            release.tag, release.url
+        ));
+    };
+    let base = format!(
+        "https://github.com/donaldkuck/D2BuddyAI/releases/download/{}",
+        release.tag
+    );
+    let client = reqwest::Client::builder()
+        .user_agent(format!("D2BuddyAI/{CURRENT_VERSION}"))
+        .connect_timeout(Duration::from_secs(15))
+        .build()?;
+    let sums = fetch_text(&client, &format!("{base}/SHA256SUMS.txt"))
+        .await
+        .with_context(|| {
+            format!(
+                "新版本 {} 缺少 SHA256SUMS.txt，已取消下载；请到发布页手动下载",
+                release.tag
+            )
+        })?;
+    let expected = checksum_for(&sums, asset).with_context(|| {
+        format!("校验文件中没有 {asset}，已取消下载；请到发布页手动下载")
+    })?;
+    let tag_file = release.tag.trim_start_matches(['v', 'V']);
+    let stem = asset.strip_suffix(".zip").unwrap_or(asset);
+    let target = crate::profile::downloads_dir().join(format!("{stem}-{tag_file}.zip"));
+    let url = format!("{base}/{asset}");
+    println!(
+        "[update] 发现新版本 {}，正在下载并校验 {asset} ...",
+        release.tag
+    );
+    download_and_verify(&client, &url, &target, &expected).await?;
+    Ok(format!(
+        "新版本 {} 已下载并通过 SHA-256 校验：{}\n解压后替换旧版即可。发布页：{}",
+        release.tag,
+        target.display(),
+        release.url
+    ))
+}
+
+pub(crate) async fn download_message() -> String {
+    match try_download_update().await {
+        Ok(message) => message,
+        Err(e) => format!("检查或下载更新失败：{e:#}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +356,67 @@ mod tests {
             "https://github.com/donaldkuck/D2BuddyAI/releases/tag/v0.3.0"
         );
         assert!(latest_release("<html>rate limited</html>").is_err());
+    }
+
+    #[test]
+    fn parses_checksum_file_for_requested_asset() {
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.zip\n\
+                    BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA *D2Buddy-macOS.zip\n";
+        assert_eq!(
+            checksum_for(sums, "D2Buddy-macOS.zip").as_deref(),
+            Some("baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(checksum_for(sums, "missing.zip"), None);
+        assert_eq!(checksum_for("xyz  D2Buddy-macOS.zip\n", "D2Buddy-macOS.zip"), None);
+    }
+
+    async fn serve_once(body: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        (format!("http://{addr}/asset.zip"), handle)
+    }
+
+    #[tokio::test]
+    async fn downloaded_update_is_verified_before_install_location() {
+        let dir = std::env::temp_dir().join(format!("d2buddy-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let body: &'static [u8] = b"verified update bytes";
+        let digest = {
+            let mut hasher = Sha256::new();
+            hasher.update(body);
+            let finalized = hasher.finalize();
+            let bytes: &[u8] = finalized.as_ref();
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let client = reqwest::Client::new();
+        let (url, server) = serve_once(body).await;
+        let target = dir.join("update.zip");
+        download_and_verify(&client, &url, &target, &digest)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+
+        let bad_target = dir.join("bad.zip");
+        let (url, server) = serve_once(body).await;
+        let error = download_and_verify(&client, &url, &bad_target, &"0".repeat(64))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.to_string().contains("SHA-256"));
+        assert!(!bad_target.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

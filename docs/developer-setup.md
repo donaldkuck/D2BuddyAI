@@ -37,6 +37,7 @@ cargo run -p d2buddy-app -- --dashboard --open
 cargo run -p d2buddy-app -- --export-diagnostics
 cargo run -p d2buddy-app -- --version
 cargo run -p d2buddy-app -- --check-update
+cargo run -p d2buddy-app -- --download-update   # 发现新版本时下载到 Downloads 并校验 SHA-256
 
 # 桌面设置（保存在用户数据目录 settings.toml；桌面模式用 D2BUDDY_DESKTOP=1 加载）
 cargo run -p d2buddy-app -- --settings-get
@@ -49,6 +50,6 @@ cargo run -p d2buddy-app --features voice-local -- --desktop-voice
 ```
 
 - 桌面窗口设置 `D2BUDDY_DESKTOP=1` 时，默认把 `practice.toml`、`growth-dashboard.html`、`quality.json`、`d2buddy.log` 与可选语音模型存入用户数据目录；可用 `D2BUDDY_DATA_DIR` 覆盖，便于测试。
-- 发布：更新 `Cargo.toml` 的 workspace 版本并提交，推送 `v*` 标签即可触发 `.github/workflows/release.yml`，自动构建 Windows/macOS 包含语音能力的桌面包并上传到对应 GitHub Release。带 `-` 的标签（如 `v0.3.0-beta.1`）自动标记为预发布。
-- `--voice-setup` 和“语音教练”首次下载模型时需要联网；下载完成后语音识别、问答与合成均在本机完成。桌面包本身不包含模型。
+- 发布：更新 `Cargo.toml` 的 workspace 版本并提交，推送 `v*` 标签即可触发 `.github/workflows/release.yml`，自动构建 Windows/macOS 包含语音能力的桌面包并上传到对应 GitHub Release，同时生成 `SHA256SUMS.txt` 供应用内更新校验。带 `-` 的标签（如 `v0.4.0-beta.1`）自动标记为预发布。桌面版「检查更新」实际调用 `--download-update`；`--check-update` 只查询不下载。
+- `--voice-setup` 和“语音教练”首次下载模型时需要联网；选择唤醒词模式时额外下载对应语言的唤醒词模型。下载完成后语音识别、问答与合成均在本机完成。桌面包本身不包含模型。
 - 本地诊断包默认写到用户数据目录的 `d2buddy-diagnostics-<时间戳>.txt`，只包含版本、不含密钥的配置摘要、连接状态枚举、训练记录数和本地计数，可手动附带发送。
