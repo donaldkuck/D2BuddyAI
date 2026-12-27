@@ -36,6 +36,42 @@ fn install_creates_gsi_subdirectory_in_the_library_with_dota() {
 }
 
 #[test]
+fn install_finds_manifest_install_dir_even_without_existing_cfg_folder() {
+    let home = std::env::temp_dir().join(format!("d2buddy-manifest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir(&home).unwrap();
+    let steam = home.join("Steam");
+    let library = home.join("DotaLibrary");
+    fs::create_dir_all(steam.join("steamapps")).unwrap();
+    fs::create_dir_all(library.join("steamapps/common/Custom Dota/game/dota")).unwrap();
+    fs::write(
+        steam.join("steamapps/libraryfolders.vdf"),
+        format!(r#""libraryfolders" {{ "1" {{ "path" {:?} }} }}"#, library),
+    )
+    .unwrap();
+    fs::write(
+        library.join("steamapps/appmanifest_570.acf"),
+        "\"AppState\" { \"appid\" \"570\" \"installdir\" \"Custom Dota\" }",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_d2buddy-ai"))
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("STEAM_PATH", &steam)
+        .env_remove("ProgramFiles(x86)")
+        .env_remove("ProgramFiles")
+        .args(["--install-gsi-cfg", "--port", "31058"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let file = library
+        .join("steamapps/common/Custom Dota/game/dota/cfg/gamestate_integration")
+        .join("gamestate_integration_d2buddy.cfg");
+    assert!(file.is_file(), "missing {}", file.display());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn replay_requires_listener_and_separate_output() {
     for args in [
         vec!["--voice-input", "question.wav"],

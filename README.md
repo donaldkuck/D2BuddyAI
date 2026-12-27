@@ -20,7 +20,7 @@ Dota 2 本地文字教练。通过游戏官方接口接收对局信息，在悬�
 
 **以后只需打开 D2Buddy，点击启动教练或语音教练。** 关闭窗口即停止联动，不会随登录启动。桌面版练习档案、设置、质量计数和日志保存在用户数据目录：macOS 为 `~/Library/Application Support/d2buddy-ai`，Windows 为 `%LOCALAPPDATA%\D2BuddyAI`。练习档案不保存 API Key、Steam 账号或聊天原文。
 
-没有收到推送？点击 **检查连接**，按清单提示确认游戏配置和 Steam 启动项。面板被遮挡时请尝试无边框窗口模式。
+没有收到推送？点击 **检查连接**，按清单提示确认游戏配置和 Steam 启动项。面板被遮挡时请尝试无边框窗口模式。如果一键配置提示找不到 Dota 2 的 `game/dota/cfg`，报错会列出已检查的 Steam 目录；确认 Dota 2 已通过 Steam 安装并至少启动过一次，仍找不到时可设置环境变量 `STEAM_PATH` 指向 Steam 根目录后重试。
 
 [开发者环境与联调](docs/developer-setup.md) · [设计文档](d2buddy_ai.md)
 

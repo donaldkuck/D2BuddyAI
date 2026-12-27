@@ -1677,12 +1677,36 @@ async fn run_main() -> Result<()> {
             return Ok(());
         }
 
+        let roots = d2buddy_gsi::steam_root_candidates();
         let candidates = d2buddy_gsi::candidate_cfg_paths();
-        // 首次安装时 gamestate_integration 子目录可能尚未创建。
-        let chosen = candidates
-            .iter()
-            .find(|p| p.ancestors().nth(2).is_some_and(Path::is_dir))
-            .context("未找到 Dota 2 的 game/dota/cfg，请用 --print-gsi-cfg 手动安装")?;
+        // 只要游戏安装目录存在即可继续，cfg / gamestate_integration 缺失时由 write_cfg 创建。
+        let has_install = |p: &PathBuf| {
+            [2usize, 3, 4]
+                .into_iter()
+                .any(|n| p.ancestors().nth(n).is_some_and(Path::is_dir))
+        };
+        let chosen = candidates.iter().find(|p| has_install(p)).with_context(|| {
+            if roots.is_empty() {
+                "未检测到 Steam 安装目录。请确认已安装 Steam 和 Dota 2；也可设置环境变量 STEAM_PATH 指向 Steam 目录后重试。"
+                    .to_string()
+            } else {
+                let roots = roots
+                    .iter()
+                    .take(6)
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("；");
+                let paths = candidates
+                    .iter()
+                    .take(6)
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("；");
+                format!(
+                    "未找到 Dota 2 的 game/dota/cfg。已检查 Steam 目录：{roots}；候选配置位置：{paths}。请确认 Dota 2 已通过 Steam 安装并至少启动过一次；仍失败可设置环境变量 STEAM_PATH 指向 Steam 目录后重试。"
+                )
+            }
+        })?;
         d2buddy_gsi::write_cfg(chosen, port)?;
         if args.desktop_setup {
             println!("游戏连接配置已安装。");

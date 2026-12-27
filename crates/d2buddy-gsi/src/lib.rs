@@ -410,29 +410,165 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
 }
 
-/// Steam 主目录候选（环境变量 `STEAM_PATH` 优先，其次三平台默认位置）。
+fn add_root(roots: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.is_dir() && !roots.contains(&path) {
+        roots.push(path);
+    }
+}
+
+/// Steam 主目录候选（环境变量 `STEAM_PATH` 优先且视为唯一覆盖；
+/// Windows 还会读取注册表、常见安装位置与各盘 Steam/SteamLibrary 目录）。
 pub fn steam_root_candidates() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
     if let Ok(p) = std::env::var("STEAM_PATH") {
-        if !p.trim().is_empty() {
-            roots.push(PathBuf::from(p));
+        let p = p.trim();
+        if !p.is_empty() {
+            return vec![PathBuf::from(p)];
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        use std::path::Path as StdPath;
+        for root in registry::steam_roots() {
+            add_root(&mut roots, root);
+        }
+        for key in ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"] {
+            if let Some(pf) = std::env::var_os(key) {
+                add_root(&mut roots, PathBuf::from(pf).join("Steam"));
+            }
+        }
+        if let Some(drive) = std::env::var_os("SystemDrive") {
+            add_root(&mut roots, PathBuf::from(drive).join("Steam"));
+        }
+        if let Some(home) = home_dir() {
+            for name in ["Steam", "SteamLibrary"] {
+                add_root(&mut roots, home.join(name));
+            }
+        }
+        for letter in b'C'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            if !StdPath::new(&drive).is_dir() {
+                continue;
+            }
+            for tail in [
+                "Steam",
+                "SteamLibrary",
+                "Games\\Steam",
+                "Games\\SteamLibrary",
+                "Program Files (x86)\\Steam",
+                "Program Files\\Steam",
+            ] {
+                let candidate = PathBuf::from(format!("{drive}{tail}"));
+                if candidate.join("steamapps").is_dir() {
+                    add_root(&mut roots, candidate);
+                }
+            }
         }
     }
     if let Some(home) = home_dir() {
-        roots.push(home.join("Library/Application Support/Steam")); // macOS
-        roots.push(home.join(".local/share/Steam")); // Linux
-        roots.push(home.join(".steam/steam")); // Linux 旧默认（符号链接目标）
-        roots.push(
-            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-        ); // Linux Flatpak
-    }
-    if let Some(pf) = std::env::var_os("ProgramFiles(x86)") {
-        roots.push(PathBuf::from(pf).join("Steam"));
-    }
-    if let Some(pf) = std::env::var_os("ProgramFiles") {
-        roots.push(PathBuf::from(pf).join("Steam"));
+        #[cfg(target_os = "macos")]
+        add_root(
+            &mut roots,
+            home.join("Library/Application Support/Steam"),
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        for rel in [
+            ".local/share/Steam",
+            ".steam/steam",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+        ] {
+            add_root(&mut roots, home.join(rel));
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = &home;
     }
     roots
+}
+
+#[cfg(windows)]
+mod registry {
+    use std::{ffi::c_void, path::PathBuf};
+
+    const HKEY_CURRENT_USER: isize = 0x80000001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x80000002u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn query(root: isize, subkey: &str, value: &str) -> Option<PathBuf> {
+        let subkey = wide(subkey);
+        let value = wide(value);
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut size = 0u32;
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize / 2) + 2];
+        let mut size = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate((size as usize / 2).min(buf.len()));
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let text = String::from_utf16(&buf).ok()?;
+        let text = text.trim().trim_matches('"').trim().replace('/', "\\");
+        (!text.is_empty()).then(|| PathBuf::from(text))
+    }
+
+    pub(super) fn steam_roots() -> Vec<PathBuf> {
+        [
+            query(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            query(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Valve\Steam",
+                "InstallPath",
+            ),
+            query(HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 }
 
 /// 极简 VDF 引号字符串提取（处理 `\\` 与 `\"` 转义），供 libraryfolders/appmanifest 解析。
@@ -498,11 +634,15 @@ pub fn find_dota_cfg_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for root in roots {
         let mut libs: Vec<PathBuf> = vec![root.clone()];
-        let vdf = root.join("steamapps/libraryfolders.vdf");
-        if let Ok(text) = std::fs::read_to_string(&vdf) {
-            for lib in parse_libraryfolders(&text) {
-                if !libs.contains(&lib) {
-                    libs.push(lib);
+        for vdf in [
+            root.join("steamapps/libraryfolders.vdf"),
+            root.join("config/libraryfolders.vdf"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(&vdf) {
+                for lib in parse_libraryfolders(&text) {
+                    if !libs.contains(&lib) {
+                        libs.push(lib);
+                    }
                 }
             }
         }
