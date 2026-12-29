@@ -57,17 +57,20 @@ def verify_desktop_features(exe, cwd, base_env, profile):
     if not reports or "D2Buddy AI 诊断包" not in reports[0].read_text(encoding="utf-8"):
         raise RuntimeError("Diagnostics report was not generated")
     seed_voice_markers(profile)
-    voice = subprocess.run([exe, "--voice-setup"], cwd=cwd, env=env,
-                           stdout=subprocess.PIPE, timeout=30, check=True)
-    if "已就绪".encode() not in voice.stdout:
-        raise RuntimeError("Packaged voice setup path is unavailable")
+    # Never submit synthetic markers to the download verifier: a bad Silero
+    # checksum correctly triggers a network download. Check feature support separately.
     settings = subprocess.run([exe, "--settings-get"], cwd=cwd, env=env,
                               stdout=subprocess.PIPE, timeout=30, check=True)
+    if b"voice_local_compiled=1" not in settings.stdout:
+        raise RuntimeError("Packaged binary lacks local speech support")
     if b"voice_models_status=ready" not in settings.stdout or b"coach_mode=macro" not in settings.stdout:
         raise RuntimeError("Packaged settings read failed")
     save = subprocess.run(
         [exe, "--settings-set", "coach_mode=detailed", "--settings-set", "stats_bracket=6",
          "--settings-set", "auto_dashboard=0", "--settings-set", "voice_trigger_mode=wake_word",
+         "--settings-set", "read_aloud=1", "--settings-set", "panel_side=1",
+         "--settings-set", "panel_alpha=2", "--settings-set", "panel_font=1",
+         "--settings-set", "panel_hold=2", "--settings-set", "local_vision=1",
          "--settings-set", "wake_word=hey buddy"],
         cwd=cwd, env=env, stdout=subprocess.PIPE, timeout=30, check=True,
     )
@@ -77,6 +80,8 @@ def verify_desktop_features(exe, cwd, base_env, profile):
                               stdout=subprocess.PIPE, timeout=30, check=True)
     for expected in (b"coach_mode=detailed", b"stats_bracket=6", b"auto_dashboard=0",
                      b"voice_trigger_mode=wake_word", "wake_word=hey buddy".encode(),
+                     b"read_aloud=1", b"panel_side=1", b"panel_alpha=2",
+                     b"panel_font=1", b"panel_hold=2", b"local_vision=1",
                      b"voice_models_status=ready"):
         if expected not in settings.stdout:
             raise RuntimeError(f"Saved desktop setting missing: {expected!r}")

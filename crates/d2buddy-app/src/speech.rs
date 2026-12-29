@@ -63,7 +63,50 @@ impl Question {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Captions {
+    pages: std::collections::VecDeque<(Instant, String)>,
+    end: Option<Instant>,
+}
+
+impl Captions {
+    fn push(&mut self, text: &str, duration: Duration, now: Instant) {
+        let start = self.end.unwrap_or(now).max(now);
+        let chars: Vec<_> = text.trim().chars().collect();
+        for (i, page) in chars.chunks(42).enumerate() {
+            let offset = duration.mul_f64((i * 42) as f64 / chars.len() as f64);
+            self.pages
+                .push_back((start + offset, page.iter().collect()));
+        }
+        self.end = Some(start + duration);
+    }
+
+    pub fn current(&mut self, now: Instant, hold: Duration) -> &str {
+        while self.pages.get(1).is_some_and(|(at, _)| *at <= now) {
+            self.pages.pop_front();
+        }
+        if self.end.is_some_and(|end| now >= end + hold) {
+            self.pages.clear();
+        }
+        self.pages.front().map_or("", |(_, text)| text.as_str())
+    }
+}
+
+#[test]
+fn subtitles_follow_audio_queue_and_linger() {
+    let mut c = Captions::default();
+    let t = Instant::now();
+    let sec = Duration::from_secs;
+    c.push(&"甲".repeat(84), sec(4), t);
+    c.push("乙", sec(1), t);
+    assert_eq!(c.current(t + sec(3), sec(4)), "甲".repeat(42));
+    assert_eq!(c.current(t + sec(4), sec(4)), "乙");
+    assert_eq!(c.current(t + sec(8), sec(4)), "乙");
+    assert_eq!(c.current(t + sec(9), sec(4)), "");
+}
+
 pub(super) struct Output<'a> {
+    pub captions: Option<Arc<Mutex<Captions>>>,
     pub play: bool,
     pub sink: PlaybackSink,
     pub wav: Option<&'a Path>,
@@ -163,6 +206,13 @@ pub(super) async fn voice_respond(
                 rate = sample_rate;
                 if let Some(p) = &player {
                     p.send(&samples, rate as u32)?;
+                    if let Some(captions) = &output.captions {
+                        let duration = Duration::from_secs_f64(samples.len() as f64 / rate as f64);
+                        captions
+                            .lock()
+                            .unwrap()
+                            .push(&sentence, duration, Instant::now());
+                    }
                     if let Some(text) = &output.spoken {
                         text.lock().unwrap().push_str(&sentence);
                     }

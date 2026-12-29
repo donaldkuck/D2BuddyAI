@@ -19,7 +19,7 @@ pub(super) fn asks(text: &str) -> bool {
     .any(|q| text == *q || text.strip_prefix("我") == Some(*q))
 }
 
-fn label(key: &str) -> Option<&'static str> {
+pub(super) fn label(key: &str) -> Option<&'static str> {
     include_str!("../../../../data/item_names.tsv")
         .lines()
         .find_map(|row| {

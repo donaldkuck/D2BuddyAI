@@ -29,7 +29,8 @@ with tempfile.TemporaryDirectory(dir=target, prefix=".package-macos-") as tmp:
     (bundle / "Info.plist").write_bytes(plistlib.dumps(dict(
         CFBundleExecutable="D2Buddy", CFBundleName="D2Buddy", CFBundlePackageType="APPL",
         CFBundleIdentifier="com.donaldkuck.d2buddy", CFBundleVersion=app_version(),
-        CFBundleShortVersionString=app_version(), NSHighResolutionCapable=True)))
+        CFBundleShortVersionString=app_version(), NSHighResolutionCapable=True,
+        NSMicrophoneUsageDescription="仅在语音教练中使用麦克风，以便在本机识别你的问题。")))
     test = tmp_path / "SetupTest.app"
     shutil.copytree(app, test)
     test_binary = test / "Contents/MacOS/D2Buddy"

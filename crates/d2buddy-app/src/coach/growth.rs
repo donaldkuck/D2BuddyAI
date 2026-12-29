@@ -449,7 +449,7 @@ impl Growth {
         let target = goal.map_or_else(|| drill.to_owned(), |g| format!("{g}。{drill}"));
         self.recap = Some(Recap {
             summary: if summary.is_empty() {
-                "在联动终端输入 r 查看详情".into()
+                "在 D2Buddy 主窗口点「赛后复盘」".into()
             } else {
                 summary.join("，")
             },

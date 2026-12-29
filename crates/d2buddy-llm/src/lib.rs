@@ -41,7 +41,10 @@ pub struct ChatPrompt {
 
 impl ChatPrompt {
     pub fn user_only(user: impl Into<String>) -> Self {
-        Self { user: user.into(), ..Self::default() }
+        Self {
+            user: user.into(),
+            ..Self::default()
+        }
     }
 
     /// 拼回单条字符串（Mock 解析与调试日志兼容路径）。
@@ -61,6 +64,10 @@ impl ChatPrompt {
 /// 文本补全的统一接口。真实实现将对接具体供应商的 HTTP API。
 #[async_trait]
 pub trait TextLlm: Send + Sync {
+    fn available(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, prompt: &str) -> Result<String>;
 
     /// 双消息补全。默认实现：拼接后转发到 `complete`（Mock 等旧实现自动兼容）。
@@ -94,6 +101,10 @@ pub struct UnconfiguredLlm;
 
 #[async_trait]
 impl TextLlm for UnconfiguredLlm {
+    fn available(&self) -> bool {
+        false
+    }
+
     async fn complete(&self, _prompt: &str) -> Result<String> {
         bail!("文本 LLM 未配置（provider 不是 mock 也不是 http，或 http 的环境变量缺失）")
     }
@@ -115,7 +126,11 @@ impl TextLlm for MockLlm {
             .find(|l| l.starts_with("有效装备白名单:"))
             .map(|l| {
                 let list = l.trim_start_matches("有效装备白名单:").trim();
-                if list.is_empty() { 0 } else { list.matches(',').count() + 1 }
+                if list.is_empty() {
+                    0
+                } else {
+                    list.matches(',').count() + 1
+                }
             })
             .unwrap_or(0);
         Ok(format!(
@@ -154,9 +169,7 @@ impl HttpLlmConfig {
                 let value = std::env::var(name)
                     .ok()
                     .filter(|v| !v.trim().is_empty())
-                    .with_context(|| {
-                        format!("环境变量 {name} 未设置（需要该供应商的 API Key）")
-                    })?;
+                    .with_context(|| format!("环境变量 {name} 未设置（需要该供应商的 API Key）"))?;
                 Some(value)
             }
         };
@@ -190,7 +203,10 @@ impl HttpLlm {
     }
 
     fn endpoint(&self) -> String {
-        format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'))
+        format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        )
     }
 
     fn request_body(&self, prompt: &ChatPrompt, stream: bool) -> serde_json::Value {
@@ -222,10 +238,18 @@ impl HttpLlm {
     /// 典型场景：连接池复用了已被服务端关闭的空闲连接（HTTP/1.0 服务器常见），
     /// 或代理/TLS 握手瞬断（实测 DeepSeek 流式时出现过 TLS EOF）。
     /// 只对「还没收到响应头」的失败重试，不重试流式中途的错误，避免重复回答。
-    async fn post_with_retry(&self, body: serde_json::Value, stream: bool) -> Result<reqwest::Response> {
+    async fn post_with_retry(
+        &self,
+        body: serde_json::Value,
+        stream: bool,
+    ) -> Result<reqwest::Response> {
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..3 {
-            let send = self.apply_auth(self.client.post(self.endpoint())).json(&body).send().await;
+            let send = self
+                .apply_auth(self.client.post(self.endpoint()))
+                .json(&body)
+                .send()
+                .await;
             match send {
                 Ok(resp) => return Ok(resp),
                 Err(e) if e.is_connect() && attempt < 2 => {
@@ -234,15 +258,14 @@ impl HttpLlm {
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| {
-                            format!(
-                                "POST {} ({}model={})",
-                                self.endpoint(),
-                                if stream { "stream, " } else { "" },
-                                self.config.model
-                            )
-                        });
+                    return Err(e).with_context(|| {
+                        format!(
+                            "POST {} ({}model={})",
+                            self.endpoint(),
+                            if stream { "stream, " } else { "" },
+                            self.config.model
+                        )
+                    });
                 }
             }
         }
@@ -276,21 +299,34 @@ struct ChatStream {
 impl ChatStream {
     async fn line(&mut self, bytes: &[u8], tx: &mpsc::Sender<String>) -> Result<()> {
         let line = std::str::from_utf8(bytes)?.trim_end();
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else { return Ok(()) };
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            return Ok(());
+        };
         if data == "[DONE]" {
             self.finished = true;
             return Ok(());
         }
-        if data.is_empty() { return Ok(()); }
-        let value: serde_json::Value = serde_json::from_str(data).context("invalid chat stream event")?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(data).context("invalid chat stream event")?;
         if value.get("error").is_some_and(|e| !e.is_null()) {
             bail!("模型在回答中途返回错误");
         }
-        if let Some(content) = value.pointer("/choices/0/delta/content").and_then(|v|v.as_str()) {
+        if let Some(content) = value
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str())
+        {
             self.full.push_str(content);
-            tx.send(content.to_owned()).await.context("LLM stream consumer closed")?;
+            tx.send(content.to_owned())
+                .await
+                .context("LLM stream consumer closed")?;
         }
-        if let Some(reason) = value.pointer("/choices/0/finish_reason").and_then(|v|v.as_str()) {
+        if let Some(reason) = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+        {
             if matches!(reason, "length" | "content_filter" | "error") {
                 bail!("模型未完成回答 {reason}");
             }
@@ -314,13 +350,18 @@ impl TextLlm for HttpLlm {
     }
 
     async fn complete_chat(&self, prompt: &ChatPrompt) -> Result<String> {
-        let resp = self.post_with_retry(self.request_body(prompt, false), false).await?;
+        let resp = self
+            .post_with_retry(self.request_body(prompt, false), false)
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             bail!("LLM 接口返回 {status}: {}", truncate(&body, 400));
         }
-        let parsed: ChatCompletionResponse = resp.json().await.context("parse chat completion response")?;
+        let parsed: ChatCompletionResponse = resp
+            .json()
+            .await
+            .context("parse chat completion response")?;
         parsed
             .choices
             .into_iter()
@@ -334,7 +375,9 @@ impl TextLlm for HttpLlm {
         prompt: &ChatPrompt,
         tx: mpsc::Sender<String>,
     ) -> Result<String> {
-        let resp = self.post_with_retry(self.request_body(prompt, true), true).await?;
+        let resp = self
+            .post_with_retry(self.request_body(prompt, true), true)
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -487,9 +530,15 @@ pub fn build_live_chat_prompt(
     let enemies = if enemy_heroes.is_empty() {
         "未知".to_string()
     } else {
-        enemy_heroes.iter().map(|n| d2buddy_meta::hero_short_name(n)).collect::<Vec<_>>().join("、")
+        enemy_heroes
+            .iter()
+            .map(|n| d2buddy_meta::hero_short_name(n))
+            .collect::<Vec<_>>()
+            .join("、")
     };
-    user.push_str(&format!("\n确认的敌方英雄（只可提及名单内的对手，不代表已知位置或出装） {enemies}"));
+    user.push_str(&format!(
+        "\n确认的敌方英雄（只可提及名单内的对手，不代表已知位置或出装） {enemies}"
+    ));
     if let Some(meta) = hero_meta {
         if !meta.item_progression.core.is_empty() {
             user.push_str(&format!(
@@ -688,7 +737,15 @@ pub fn build_live_chat_prompt(
                 let attr = if it.attributes.is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", it.attributes.iter().take(4).cloned().collect::<Vec<_>>().join("; "))
+                    format!(
+                        ": {}",
+                        it.attributes
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
                 };
                 format!("{}({}){}", it.display_name, name, attr)
             })
@@ -697,7 +754,11 @@ pub fn build_live_chat_prompt(
     if !item_lines.is_empty() {
         user.push_str(&format!("\n当前装备属性: {}", item_lines.join("；")));
     }
-    ChatPrompt { system, user, ..ChatPrompt::default() }
+    ChatPrompt {
+        system,
+        user,
+        ..ChatPrompt::default()
+    }
 }
 
 /// 构建赛后复盘提示词（长文本，Phase 1 先拼装接口，深度报告在 Phase 2 GUI 展示）。
@@ -794,7 +855,11 @@ pub fn build_bp_chat_prompt(
         user.push_str(&format!("\n玩家语音提问: {q}"));
     }
     user.push_str("\n结合双方阵容选出最适合的一个英雄，用一到两句口语化的话给出选择和具体理由。");
-    ChatPrompt { system, user, ..ChatPrompt::default() }
+    ChatPrompt {
+        system,
+        user,
+        ..ChatPrompt::default()
+    }
 }
 
 /// 旧版单字符串入口（保持兼容：调试输出/Mock 解析路径）。
@@ -869,12 +934,25 @@ mod tests {
     async fn mock_llm_returns_suggestion_with_summary() {
         let store = test_store();
         let enemies = vec!["npc_dota_hero_axe".to_string()];
-        let prompt = build_live_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store, &enemies);
-        assert!(prompt.contains("bfury"), "prompt must carry whitelist: {prompt}");
+        let prompt = build_live_prompt(
+            &test_snapshot(),
+            store.hero("npc_dota_hero_antimage"),
+            &store,
+            &enemies,
+        );
+        assert!(
+            prompt.contains("bfury"),
+            "prompt must carry whitelist: {prompt}"
+        );
         let out = MockLlm.complete(&prompt).await.unwrap();
         assert!(out.contains("Mock教练"), "output: {out}");
         // 双消息路径经默认转发同样可用。
-        let chat = build_live_chat_prompt(&test_snapshot(), store.hero("npc_dota_hero_antimage"), &store, &enemies);
+        let chat = build_live_chat_prompt(
+            &test_snapshot(),
+            store.hero("npc_dota_hero_antimage"),
+            &store,
+            &enemies,
+        );
         assert!(chat.system.contains("白名单"));
         assert!(chat.user.contains("局势摘要"));
         // 结构化属性/技能/当前装备属性都应注入 user prompt。
@@ -925,13 +1003,17 @@ mod tests {
             "ranked",
             Some("我玩什么好"),
         );
-        assert!(prompt.user.contains("Crystal Maiden"), "user: {}", prompt.user);
-        assert!(prompt.user.contains("玩家语音提问: 我玩什么好"), "user: {}", prompt.user);
-        let candidates_section = prompt
-            .user
-            .split("候选名单")
-            .nth(1)
-            .unwrap_or("");
+        assert!(
+            prompt.user.contains("Crystal Maiden"),
+            "user: {}",
+            prompt.user
+        );
+        assert!(
+            prompt.user.contains("玩家语音提问: 我玩什么好"),
+            "user: {}",
+            prompt.user
+        );
+        let candidates_section = prompt.user.split("候选名单").nth(1).unwrap_or("");
         assert!(
             !candidates_section.contains("Medusa"),
             "banned hero must not be a candidate: {candidates_section}"
@@ -949,7 +1031,10 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_llm_errors() {
         assert!(UnconfiguredLlm.complete("x").await.is_err());
-        assert!(UnconfiguredLlm.complete_chat(&ChatPrompt::user_only("x")).await.is_err());
+        assert!(UnconfiguredLlm
+            .complete_chat(&ChatPrompt::user_only("x"))
+            .await
+            .is_err());
     }
 
     #[test]
@@ -962,7 +1047,10 @@ mod tests {
         assert!(err.is_err(), "missing env key must error, got {err:?}");
         // 不给环境变量名 = 免鉴权模式（本地 Ollama），允许构造。
         let cfg = HttpLlmConfig::from_env("http://127.0.0.1:11434/v1/", "llama3", None).unwrap();
-        assert_eq!(cfg.base_url, "http://127.0.0.1:11434/v1", "trailing slash trimmed");
+        assert_eq!(
+            cfg.base_url, "http://127.0.0.1:11434/v1",
+            "trailing slash trimmed"
+        );
         assert!(cfg.api_key.is_none());
     }
 
@@ -972,13 +1060,29 @@ mod tests {
         let mut stream = ChatStream::default();
         stream.line(b": keep-alive", &tx).await.unwrap();
         stream.line(b"", &tx).await.unwrap();
-        stream.line(r#"data: {"choices":[{"delta":{"content":"狂战"}}]}"#.as_bytes(), &tx).await.unwrap();
+        stream
+            .line(
+                r#"data: {"choices":[{"delta":{"content":"狂战"}}]}"#.as_bytes(),
+                &tx,
+            )
+            .await
+            .unwrap();
         assert_eq!(rx.recv().await.as_deref(), Some("狂战"));
         assert!(stream.finish().is_err());
-        for bad in [r#"data: {"choices":[{"finish_reason":"length"}]}"#, "data: not-json", r#"data: {"error":{"message":"oops"}}"#] {
-            assert!(ChatStream::default().line(bad.as_bytes(), &tx).await.is_err());
+        for bad in [
+            r#"data: {"choices":[{"finish_reason":"length"}]}"#,
+            "data: not-json",
+            r#"data: {"error":{"message":"oops"}}"#,
+        ] {
+            assert!(ChatStream::default()
+                .line(bad.as_bytes(), &tx)
+                .await
+                .is_err());
         }
-        for end in ["data: [DONE]", r#"data: {"choices":[{"finish_reason":"stop"}]}"#] {
+        for end in [
+            "data: [DONE]",
+            r#"data: {"choices":[{"finish_reason":"stop"}]}"#,
+        ] {
             let mut chat = ChatStream::default();
             chat.line(end.as_bytes(), &tx).await.unwrap();
             assert!(chat.finish().is_ok());
@@ -1024,16 +1128,25 @@ mod tests {
         })
         .unwrap();
 
-        let out = llm.complete_chat(&ChatPrompt::user_only("出什么装?")).await.unwrap();
+        let out = llm
+            .complete_chat(&ChatPrompt::user_only("出什么装?"))
+            .await
+            .unwrap();
         assert_eq!(out, "完整回答：先狂战");
 
         let (tx, mut rx) = mpsc::channel::<String>(16);
-        let streamed = llm.complete_chat_stream(&ChatPrompt::user_only("出什么装?"), tx).await.unwrap();
+        let streamed = llm
+            .complete_chat_stream(&ChatPrompt::user_only("出什么装?"), tx)
+            .await
+            .unwrap();
         assert_eq!(streamed, "先出狂战再说");
         let mut collected = String::new();
         while let Ok(tok) = rx.try_recv() {
             collected.push_str(&tok);
         }
-        assert_eq!(collected, streamed, "channel tokens must concatenate to the full text");
+        assert_eq!(
+            collected, streamed,
+            "channel tokens must concatenate to the full text"
+        );
     }
 }

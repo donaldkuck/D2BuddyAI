@@ -44,7 +44,9 @@ sealed class Overlay : Form {
     readonly object gate = new object();
     Frame pending, latest;
     bool hidden, done, leftSide, forceCompact;
+    static readonly double[] Opacities = { .70, .55, .90 };
     int opacityStep;
+    readonly bool largeFont = Environment.GetEnvironmentVariable("D2_PANEL_FONT")=="1";
     float scale;
 
     Overlay() {
@@ -53,7 +55,10 @@ sealed class Overlay : Form {
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         BackColor = Color.FromArgb(12,22,33);
-        Opacity = .93;
+        leftSide = Environment.GetEnvironmentVariable("D2_PANEL_SIDE")=="1";
+        if (!int.TryParse(Environment.GetEnvironmentVariable("D2_PANEL_ALPHA"),out opacityStep) ||
+            opacityStep < 0 || opacityStep >= Opacities.Length) opacityStep=0;
+        Opacity = Opacities[opacityStep];
         DoubleBuffered = true;
         using (var g = CreateGraphics()) systemScale = scale = g.DpiX / 96f;
         ClientSize = new Size((int)(308*scale), (int)(218*scale));
@@ -127,7 +132,7 @@ sealed class Overlay : Form {
         lock (gate) {
             if (done) { Application.ExitThread(); return; }
             hide = hidden;
-            double alpha = .93 * (1 - .15 * opacityStep);
+            double alpha = Opacities[opacityStep];
             if (Math.Abs(Opacity - alpha) > .001) Opacity = alpha;
             latest = pending;
             stale = age.ElapsedMilliseconds >= 8000;
@@ -145,7 +150,10 @@ sealed class Overlay : Form {
         using (var font = new Font("Microsoft YaHei UI", size, size >= 15 ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel))
         using (var brush = new SolidBrush(color))
         using (var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.LineLimit })
+        {
+            g.DrawString(text, font, Brushes.Black, new RectangleF(x+1,y+1,width,height), format);
             g.DrawString(text, font, brush, new RectangleF(x,y,width,height), format);
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e) {
@@ -157,12 +165,12 @@ sealed class Overlay : Form {
         LabelText(g,live ? "●  已连接   " + latest.clock : latest == null ? "○  等待推送" : "○  数据已过期",
                   live ? mint : Color.Orange,12,155,13,145,22);
         LabelText(g,live ? (latest.advice == "" ? "暂无新提醒" : latest.advice) :
-                  latest == null ? "已就绪，等待对局数据" : "等待恢复连接",Color.White,15,16,42,276,67);
+                  latest == null ? "已就绪，等待对局数据" : "等待恢复连接",Color.White,largeFont ? 18 : 15,16,38,276,73);
         if (compact) return;
         LabelText(g,"局势",muted,12,16,113,36,22);
         LabelText(g,live ? (latest.outlook == "" ? "等待比赛开始" : latest.outlook) : "—",Color.White,13,54,112,239,60);
         LabelText(g,"训练",muted,12,16,175,36,22);
-        LabelText(g,live ? latest.goal : "在联动终端输入 1–5 设置位置",mint,13,54,174,239,42);
+        LabelText(g,live ? latest.goal : "在 D2Buddy 主窗口点「本局位置」",mint,13,54,174,239,42);
     }
 
     public sealed class LayoutCase {
@@ -188,11 +196,11 @@ sealed class Overlay : Form {
         Receive("side"); Receive("compact"); Receive("opacity");
         Tick(null, EventArgs.Empty);
         var frame = Placement(wide, 1, out compact);
-        if (frame.Left != -1902 || frame.Height != 112 || Math.Abs(Opacity - .93*.85) > .01) return false;
+        if (frame.Left != -1902 || frame.Height != 112 || Math.Abs(Opacity - .55) > .01) return false;
         Receive("side"); Receive("compact"); Receive("opacity"); Receive("opacity");
         Tick(null, EventArgs.Empty);
         frame = Placement(wide, 1, out compact);
-        if (!hidden || frame.Right != -18 || frame.Height != 218 || Math.Abs(Opacity - .93) >= .01) return false;
+        if (!hidden || frame.Right != -18 || frame.Height != 218 || Math.Abs(Opacity - .70) >= .01) return false;
         var busy = new Frame { clock="02:16", goal="", advice="撤退", outlook="", compact=true };
         Receive(json.Serialize(busy));
         Tick(null, EventArgs.Empty);

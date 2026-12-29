@@ -4,6 +4,9 @@
 @interface Desktop : NSObject <NSApplicationDelegate> {
     NSWindow *window;
     NSWindow *settingsWindow;
+    NSPanel *aiPanel;
+    NSTextField *aiURL, *aiModel, *aiKey, *aiStatus;
+    NSPopUpButton *aiProvider;
     NSTextView *output;
     NSButton *setup, *check, *start, *voice;
     NSTask *worker, *statusTask;
@@ -53,7 +56,7 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
-    window.title = @"D2Buddy AI · 本地文字教练";
+    window.title = @"D2Buddy AI · 智能对局教练";
     NSTextField *title = [NSTextField labelWithString:@"连接 Dota 2"];
     title.font = [NSFont systemFontOfSize:23 weight:NSFontWeightSemibold];
     title.frame = NSMakeRect(24,514,580,34);
@@ -79,6 +82,9 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
         if (i==2) start=button;
         if (i==11) voice=button;
     }
+    NSButton *role = [NSButton buttonWithTitle:@"本局位置 ▾" target:self action:@selector(showRoles:)];
+    role.frame = NSMakeRect(166,22,142,38);
+    [window.contentView addSubview:role];
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(18,170,594,232)];
     scroll.hasVerticalScroller = YES;
     output = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,574,232)];
@@ -100,6 +106,9 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     [self refreshStatus];
 }
 - (NSString *)runCapture:(NSArray<NSString *> *)arguments {
+    return [self capture:arguments data:nil];
+}
+- (NSString *)capture:(NSArray<NSString *> *)arguments data:(NSString *)payload {
     NSURL *root = NSBundle.mainBundle.resourceURL;
     NSTask *task = [NSTask new];
     task.executableURL = [root URLByAppendingPathComponent:@"d2buddy-ai"];
@@ -110,9 +119,14 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     task.environment = env;
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = task.standardError = pipe;
-    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    NSPipe *request = payload ? [NSPipe pipe] : nil;
+    task.standardInput = request ?: (id)[NSFileHandle fileHandleWithNullDevice];
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) return nil;
+    if (request) {
+        [request.fileHandleForWriting writeData:[payload dataUsingEncoding:NSUTF8StringEncoding] error:nil];
+        [request.fileHandleForWriting closeFile];
+    }
     NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
     [task waitUntilExit];
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -209,7 +223,11 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
             strongSelf->voice.enabled = YES;
             strongSelf->start.title = @"启动教练";
             strongSelf->voice.title = @"语音教练";
-            if ([mode isEqualToString:@"watch"]) {
+            if (status==78 && ([mode isEqualToString:@"watch"] || [mode isEqualToString:@"voice"])) {
+                [strongSelf log:@"请先连接 AI 模型，保存后再启动教练。\n"];
+                [strongSelf openSettings:nil];
+                if (strongSelf->settingsWindow) [strongSelf openAI:nil];
+            } else if ([mode isEqualToString:@"watch"]) {
                 [strongSelf log:@"教练已停止。\n"];
             } else if ([mode isEqualToString:@"voice"]) {
                 [strongSelf log:@"语音教练已停止。\n"];
@@ -223,6 +241,88 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
             }
         });
     });
+}
+- (void)aiPreset:(NSPopUpButton *)sender {
+    NSInteger i = sender.indexOfSelectedItem;
+    aiURL.stringValue = @[@"https://api.deepseek.com",@"https://api.openai.com/v1",@"http://127.0.0.1:11434/v1",@""][i];
+    aiModel.stringValue = @[@"deepseek-chat",@"gpt-4o-mini",@"llama3.1",@""][i];
+    aiKey.stringValue = @"";
+}
+- (void)aiAction:(NSButton *)sender {
+    BOOL clear = sender.tag == 2;
+    if (clear) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"删除已保存的模型设置和密钥？";
+        [alert addButtonWithTitle:@"取消"];
+        [alert addButtonWithTitle:@"清除"];
+        if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    }
+    NSString *data = [NSString stringWithFormat:@"%@\n%@\n%@",aiURL.stringValue,aiModel.stringValue,aiKey.stringValue];
+    for (NSControl *c in aiPanel.contentView.subviews) c.enabled = NO;
+    aiStatus.stringValue = clear ? @"正在清除…" : @"正在测试连接，请稍候…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        __block NSString *reply = [self capture:@[clear ? @"--ai-clear" : @"--ai-save"] data:clear ? nil : data];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSControl *c in aiPanel.contentView.subviews) c.enabled = YES;
+            if ([reply hasPrefix:@"OK "]) {
+                aiKey.stringValue = @"";
+                if (clear) { [aiProvider selectItemAtIndex:0]; [self aiPreset:aiProvider]; }
+                reply = [reply substringFromIndex:3];
+            }
+            aiStatus.stringValue = reply.length ? reply : @"操作失败，请检查安装包和钥匙串权限";
+        });
+    });
+}
+- (void)closeAI:(id)sender {
+    [settingsWindow endSheet:aiPanel];
+    aiKey.stringValue = @"";
+    aiPanel = nil;
+}
+- (void)openAI:(id)sender {
+    aiPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,530,352) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    aiPanel.title = @"AI 模型";
+    NSView *v = aiPanel.contentView;
+    MakeLabel(v,@"服务商",302);
+    aiProvider = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(135,302,370,26) pullsDown:NO];
+    [aiProvider addItemsWithTitles:@[@"DeepSeek",@"OpenAI",@"Ollama（本机）",@"自定义（兼容 OpenAI）"]];
+    aiProvider.target = self;
+    aiProvider.action = @selector(aiPreset:);
+    [v addSubview:aiProvider];
+    aiURL = [NSTextField new]; aiModel = [NSTextField new]; aiKey = [NSSecureTextField new];
+    NSArray *fields = @[aiURL,aiModel,aiKey];
+    for (int i=0;i<3;i++) {
+        MakeLabel(v,@[@"API 地址",@"模型名称",@"API Key"][i],264-i*38);
+        NSTextField *f = fields[i];
+        f.frame = NSMakeRect(138,264-i*38,364,24);
+        [v addSubview:f];
+    }
+    [self aiPreset:aiProvider];
+    NSTextField *help = [NSTextField wrappingLabelWithString:@"从服务商控制台复制密钥，本机 Ollama 可留空。模型名按账号可用列表填写。测试及对局分析会调用模型，可能产生费用。启用后自动发送问题和相关对局信息。"];
+    help.frame = NSMakeRect(24,116,482,60);
+    [v addSubview:help];
+    aiStatus = [NSTextField wrappingLabelWithString:@"尚未设置 AI 模型，请选择服务商并填写密钥。"];
+    aiStatus.frame = NSMakeRect(24,62,482,46);
+    [v addSubview:aiStatus];
+    NSString *reply = [[self runCapture:@[@"--ai-get"]] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSArray *parts = [reply componentsSeparatedByString:@"\n"];
+    if (parts.count == 2) {
+        NSInteger i = 0;
+        for (;i<3;i++) {
+            [aiProvider selectItemAtIndex:i];
+            [self aiPreset:aiProvider];
+            if ([aiURL.stringValue isEqualToString:parts[0]]) break;
+        }
+        [aiProvider selectItemAtIndex:i];
+        aiURL.stringValue = parts[0]; aiModel.stringValue = parts[1];
+        aiStatus.stringValue = @"已配置。地址不变时留空可沿用已保存的密钥。";
+    } else if (reply.length) aiStatus.stringValue = reply;
+    for (int i=0;i<3;i++) {
+        NSButton *button = [NSButton buttonWithTitle:@[@"测试并保存",@"清除配置",@"关闭"][i] target:self action:i==2 ? @selector(closeAI:) : @selector(aiAction:)];
+        button.tag = i+1;
+        button.frame = NSMakeRect(i==2 ? 382 : 20+i*134,18,126,32);
+        [v addSubview:button];
+    }
+    [settingsWindow beginSheet:aiPanel completionHandler:nil];
 }
 - (void)openSettings:(id)sender {
     if (worker) { [self log:@"请先停止当前教练或操作。\n"]; return; }
@@ -239,7 +339,7 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
         [settingsWindow close];
         settingsWindow = nil;
     }
-    settingsWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,540,500)
+    settingsWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,540,680)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
     settingsWindow.releasedWhenClosed = NO;
@@ -247,9 +347,9 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     NSView *v = settingsWindow.contentView;
     NSTextField *title = [NSTextField labelWithString:@"教练设置"];
     title.font = [NSFont systemFontOfSize:21 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(24,452,490,30);
+    title.frame = NSMakeRect(24,632,490,30);
     [v addSubview:title];
-    CGFloat y = 414;
+    CGFloat y = 594;
     MakeLabel(v, @"教练模式", y);
     MakePopup(v, @[@"大局（默认）", @"细节（更多对线提醒）"], 101, y,
               [values[@"coach_mode"] isEqualToString:@"detailed"] ? 1 : 0);
@@ -279,15 +379,27 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     MakeLabel(v, @"句末静音（毫秒，250–1500）", y);
     MakeInput(v, 107, y, values[@"voice_endpoint_ms"] ?: @"360");
     NSButton *autoBoard = [NSButton checkboxWithTitle:@"保存对局后自动更新成长看板" target:nil action:nil];
-    autoBoard.frame = NSMakeRect(180,142,330,24);
+    autoBoard.frame = NSMakeRect(180,322,330,24);
     autoBoard.tag = 108;
     autoBoard.state = [values[@"auto_dashboard"] isEqualToString:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
     [v addSubview:autoBoard];
     NSButton *barge = [NSButton checkboxWithTitle:@"允许说话打断当前播报" target:nil action:nil];
-    barge.frame = NSMakeRect(180,114,330,24);
+    barge.frame = NSMakeRect(180,294,330,24);
     barge.tag = 109;
     barge.state = [values[@"voice_barge_in"] isEqualToString:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
     [v addSubview:barge];
+    MakeLabel(v, @"启动教练", 264);
+    MakePopup(v, @[@"中文播报（不开麦）",@"仅文字"], 120, 264, [values[@"read_aloud"] integerValue]);
+    MakeLabel(v, @"局势识别", 234);
+    MakePopup(v, @[@"仅游戏数据",@"额外分析游戏画面（本地）"], 121, 234, [values[@"local_vision"] integerValue]);
+    MakeLabel(v, @"悬浮窗位置", 204);
+    MakePopup(v, @[@"右上角",@"左上角"], 122, 204, [values[@"panel_side"] integerValue]);
+    MakeLabel(v, @"背景", 174);
+    MakePopup(v, @[@"半透明",@"更透明",@"深色"], 123, 174, [values[@"panel_alpha"] integerValue]);
+    MakeLabel(v, @"提醒字号", 144);
+    MakePopup(v, @[@"标准",@"大字"], 124, 144, [values[@"panel_font"] integerValue]);
+    MakeLabel(v, @"字幕保留", 114);
+    MakePopup(v, @[@"4 秒",@"8 秒",@"12 秒"], 125, 114, [values[@"panel_hold"] integerValue]);
     MakeLabel(v, @"语音模型", 80);
     NSTextField *modelStatus = [NSTextField wrappingLabelWithString:@""];
     modelStatus.frame = NSMakeRect(180,72,330,34);
@@ -314,6 +426,9 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     NSButton *cancel = [NSButton buttonWithTitle:@"取消" target:self action:@selector(closeSettings:)];
     cancel.frame = NSMakeRect(132,24,80,32);
     [v addSubview:cancel];
+    NSButton *ai = [NSButton buttonWithTitle:@"AI 模型…" target:self action:@selector(openAI:)];
+    ai.frame = NSMakeRect(226,24,130,32);
+    [v addSubview:ai];
     [settingsWindow center];
     [settingsWindow makeKeyAndOrderFront:nil];
 }
@@ -365,6 +480,12 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
     NSString *gameValue = gameCodes[(NSUInteger)game.indexOfSelectedItem];
     NSString *triggerValue = trigger.indexOfSelectedItem == 0 ? @"open_mic_vad" : @"wake_word";
     NSArray *args = @[
+        @"--settings-set", [@"read_aloud=" stringByAppendingFormat:@"%ld", (long)[(NSPopUpButton *)[v viewWithTag:120] indexOfSelectedItem]],
+        @"--settings-set", [@"local_vision=" stringByAppendingFormat:@"%ld", (long)[(NSPopUpButton *)[v viewWithTag:121] indexOfSelectedItem]],
+        @"--settings-set", [@"panel_side=" stringByAppendingFormat:@"%ld", (long)[(NSPopUpButton *)[v viewWithTag:122] indexOfSelectedItem]],
+        @"--settings-set", [@"panel_alpha=" stringByAppendingFormat:@"%ld", (long)[(NSPopUpButton *)[v viewWithTag:123] indexOfSelectedItem]],
+        @"--settings-set", [@"panel_font=" stringByAppendingFormat:@"%ld", (long)[(NSPopUpButton *)[v viewWithTag:124] indexOfSelectedItem]],
+        @"--settings-set", [@"panel_hold=" stringByAppendingFormat:@"%ld", (long)[(NSPopUpButton *)[v viewWithTag:125] indexOfSelectedItem]],
         @"--settings-set", [@"coach_mode=" stringByAppendingString:coachValue],
         @"--settings-set", [@"game_mode=" stringByAppendingString:gameValue],
         @"--settings-set", [@"stats_bracket=" stringByAppendingFormat:@"%ld", (long)bracket.indexOfSelectedItem],
@@ -389,6 +510,29 @@ static NSTextField *MakeInput(NSView *view, NSInteger tag, CGFloat y, NSString *
         [self closeSettings:nil];
         [self runWorker:@[@"--voice-models-remove"] mode:@"models"];
     }];
+}
+- (void)showRoles:(NSButton *)sender {
+    if ([currentMode isEqualToString:@"voice"]) {
+        [self log:@"请直接说出位置，例如“我打三号位”。\n"];
+        return;
+    }
+    if (!input || ![currentMode isEqualToString:@"watch"]) {
+        [self log:@"请先启动教练并进入游戏。\n"];
+        return;
+    }
+    NSMenu *menu = [NSMenu new];
+    NSArray *roles = @[@"0  清除位置",@"1  优势路核心",@"2  中路",@"3  劣势路核心",@"4  游走辅助",@"5  保护辅助"];
+    for (NSInteger i=0; i<roles.count; i++) {
+        NSMenuItem *item = [menu addItemWithTitle:roles[i] action:@selector(selectRole:) keyEquivalent:@""];
+        item.tag = i;
+        item.target = self;
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
+}
+- (void)selectRole:(NSMenuItem *)item {
+    NSString *key = [NSString stringWithFormat:@"%ld\n",(long)item.tag];
+    if (![input.fileHandleForWriting writeData:[key dataUsingEncoding:NSUTF8StringEncoding] error:NULL])
+        [self log:@"教练连接已关闭。\n"];
 }
 - (void)click:(NSButton *)button {
     NSInteger tag = button.tag;

@@ -1,17 +1,19 @@
 //! 桌面设置：保存到用户数据目录的 settings.toml，不改写手工配置或密钥。
 use crate::{coach::CoachMode, profile, AppConfig};
 use anyhow::{bail, Context, Result};
+use d2buddy_voice::TriggerMode;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
-use d2buddy_voice::TriggerMode;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct DesktopSettings {
+    #[serde(default)]
+    pub panel: Panel,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coach_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,6 +34,23 @@ pub(crate) struct DesktopSettings {
     pub voice_barge_in: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Panel {
+    pub read_aloud: u8,
+    pub local_vision: u8,
+    pub panel_side: u8,
+    pub panel_alpha: u8,
+    pub panel_font: u8,
+    pub panel_hold: u8,
+}
+
+impl Panel {
+    pub fn hold(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(4 + 4 * self.panel_hold as u64)
+    }
+}
+
 pub(crate) fn file_path() -> PathBuf {
     profile::data_dir().join("settings.toml")
 }
@@ -47,9 +66,55 @@ fn parse_bool(text: &str) -> Result<bool> {
 fn update_value(settings: &mut DesktopSettings, key: &str, value: &str) -> Result<()> {
     let value = value.trim();
     match key {
+        "read_aloud" => {
+            settings.panel.read_aloud = value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 2)
+                .context("选项超出范围")?
+        }
+        "local_vision" => {
+            settings.panel.local_vision = value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 2)
+                .context("选项超出范围")?
+        }
+        "panel_side" => {
+            settings.panel.panel_side = value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 2)
+                .context("选项超出范围")?
+        }
+        "panel_alpha" => {
+            settings.panel.panel_alpha = value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 3)
+                .context("选项超出范围")?
+        }
+        "panel_font" => {
+            settings.panel.panel_font = value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 2)
+                .context("选项超出范围")?
+        }
+        "panel_hold" => {
+            settings.panel.panel_hold = value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v < 3)
+                .context("选项超出范围")?
+        }
+
         "coach_mode" => {
             let v = value.to_ascii_lowercase();
-            ensure_value(matches!(v.as_str(), "macro" | "detailed"), "只能是 macro 或 detailed")?;
+            ensure_value(
+                matches!(v.as_str(), "macro" | "detailed"),
+                "只能是 macro 或 detailed",
+            )?;
             settings.coach_mode = Some(v);
         }
         "game_mode" => {
@@ -91,7 +156,10 @@ fn update_value(settings: &mut DesktopSettings, key: &str, value: &str) -> Resul
         }
         "voice_endpoint_ms" => {
             let n: u32 = value.parse().context("句末静音需要整数毫秒")?;
-            ensure_value((250..=1500).contains(&n), "句末静音需在 250 到 1500 毫秒之间")?;
+            ensure_value(
+                (250..=1500).contains(&n),
+                "句末静音需在 250 到 1500 毫秒之间",
+            )?;
             settings.voice_endpoint_ms = Some(n);
         }
         "voice_barge_in" => settings.voice_barge_in = Some(parse_bool(value)?),
@@ -137,7 +205,9 @@ impl DesktopSettings {
         let mut file = options
             .open(&tmp)
             .with_context(|| format!("写入设置 {}", tmp.display()))?;
-        let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all());
         drop(file);
         if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
             let _ = fs::remove_file(&tmp);
@@ -149,6 +219,37 @@ impl DesktopSettings {
 
 fn validate_stored(settings: &DesktopSettings) -> Result<()> {
     let mut check = DesktopSettings::default();
+    update_value(
+        &mut check,
+        "read_aloud",
+        &settings.panel.read_aloud.to_string(),
+    )?;
+    update_value(
+        &mut check,
+        "local_vision",
+        &settings.panel.local_vision.to_string(),
+    )?;
+    update_value(
+        &mut check,
+        "panel_side",
+        &settings.panel.panel_side.to_string(),
+    )?;
+    update_value(
+        &mut check,
+        "panel_alpha",
+        &settings.panel.panel_alpha.to_string(),
+    )?;
+    update_value(
+        &mut check,
+        "panel_font",
+        &settings.panel.panel_font.to_string(),
+    )?;
+    update_value(
+        &mut check,
+        "panel_hold",
+        &settings.panel.panel_hold.to_string(),
+    )?;
+
     if let Some(v) = &settings.coach_mode {
         update_value(&mut check, "coach_mode", v)?;
     }
@@ -177,8 +278,7 @@ pub(crate) fn save_updates(pairs: &[(String, String)]) -> Result<DesktopSettings
     let path = file_path();
     let mut settings = DesktopSettings::load_from(&path)?;
     for (key, value) in pairs {
-        update_value(&mut settings, key, value)
-            .with_context(|| format!("设置项 {key} 无效"))?;
+        update_value(&mut settings, key, value).with_context(|| format!("设置项 {key} 无效"))?;
     }
     settings.save_to(&path)?;
     Ok(settings)
@@ -186,6 +286,13 @@ pub(crate) fn save_updates(pairs: &[(String, String)]) -> Result<DesktopSettings
 
 /// 把有效的桌面设置叠加到本次配置上。手工损坏的字段忽略并提示，不阻塞启动。
 pub(crate) fn apply_to_config(cfg: &mut AppConfig, settings: &DesktopSettings) {
+    cfg.panel = settings.panel.clone();
+    if profile::desktop_active() {
+        cfg.vision.enabled = cfg.panel.local_vision == 1;
+        cfg.vision.provider = "local_cv".into();
+        cfg.vision.capture_on_alert = true;
+        cfg.vision.capture_on_question = true;
+    }
     if let Some(v) = &settings.coach_mode {
         cfg.coach_mode = if v.eq_ignore_ascii_case("detailed") {
             CoachMode::Detailed
@@ -263,6 +370,12 @@ pub(crate) fn effective_lines(cfg: &AppConfig) -> Vec<(&'static str, String)> {
         cfg.voice.wake_word.trim()
     };
     vec![
+        ("read_aloud", cfg.panel.read_aloud.to_string()),
+        ("local_vision", cfg.panel.local_vision.to_string()),
+        ("panel_side", cfg.panel.panel_side.to_string()),
+        ("panel_alpha", cfg.panel.panel_alpha.to_string()),
+        ("panel_font", cfg.panel.panel_font.to_string()),
+        ("panel_hold", cfg.panel.panel_hold.to_string()),
         ("coach_mode", coach_mode.into()),
         ("game_mode", game_mode.into()),
         ("stats_bracket", cfg.stats_bracket.unwrap_or(0).to_string()),
@@ -332,7 +445,10 @@ mod tests {
             ("voice_endpoint_ms", "100"),
             ("unknown", "1"),
         ] {
-            assert!(update_value(&mut settings, key, value).is_err(), "{key}={value}");
+            assert!(
+                update_value(&mut settings, key, value).is_err(),
+                "{key}={value}"
+            );
         }
     }
 
@@ -349,7 +465,9 @@ mod tests {
         let mut cfg = AppConfig::default();
         apply_to_config(&mut cfg, &loaded);
         assert_eq!(cfg.voice.wake_word, "小布丁");
-        assert!(effective_lines(&cfg).iter().any(|(k, v)| *k == "coach_mode" && v == "macro"));
+        assert!(effective_lines(&cfg)
+            .iter()
+            .any(|(k, v)| *k == "coach_mode" && v == "macro"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

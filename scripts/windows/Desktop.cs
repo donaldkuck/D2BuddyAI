@@ -6,7 +6,106 @@ using System.IO;
 using System.Text;
 using System.Windows.Forms;
 
+class AiDialog : Form {
+    readonly TextBox url, model, key;
+    readonly Label status;
+    readonly ComboBox provider;
+    readonly Button save, clear;
+    bool busy;
+    readonly string[] urls = {"https://api.deepseek.com","https://api.openai.com/v1","http://127.0.0.1:11434/v1",""};
+    readonly string[] models = {"deepseek-chat","gpt-4o-mini","llama3.1",""};
+
+    TextBox Field(string title,int y) {
+        Controls.Add(new Label {Text=title, Left=20,Top=y+3,Width=118});
+        var box=new TextBox {Left=140,Top=y,Width=372};
+        Controls.Add(box);
+        return box;
+    }
+
+    static string Request(string action, string data) {
+        string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"app");
+        var info=new ProcessStartInfo(Path.Combine(root,"d2buddy-ai.exe"),action) {
+            WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardOutput=true,RedirectStandardInput=true,StandardOutputEncoding=Encoding.UTF8
+        };
+        info.EnvironmentVariables["D2BUDDY_DESKTOP"]="1";
+        using (var p=Process.Start(info)) {
+            byte[] bytes=Encoding.UTF8.GetBytes(data);
+            p.StandardInput.BaseStream.Write(bytes,0,bytes.Length);
+            p.StandardInput.Close();
+            string reply=p.StandardOutput.ReadToEnd().Trim();
+            p.WaitForExit();
+            return reply;
+        }
+    }
+
+    void Run(string action) {
+        string data=url.Text+"\n"+model.Text+"\n"+key.Text;
+        busy=true;
+        save.Enabled=clear.Enabled=provider.Enabled=url.Enabled=model.Enabled=key.Enabled=false;
+        status.Text=action=="--ai-save" ? "正在测试连接，请稍候…" : "正在访问 Windows 凭据管理器…";
+        var worker=new System.ComponentModel.BackgroundWorker();
+        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs e) { e.Result=Request(action,data); };
+        worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs e) {
+            busy=false;
+            save.Enabled=clear.Enabled=provider.Enabled=url.Enabled=model.Enabled=key.Enabled=true;
+            string reply=e.Error==null ? (string)e.Result : "无法启动服务，请检查安装包是否完整。";
+            if(action=="--ai-get" && reply.Contains("\n")) {
+                string[] parts=reply.Replace("\r","").Split('\n');
+                int i=Array.IndexOf(urls,parts[0]);
+                provider.SelectedIndex=i<0 ? 3 : i;
+                url.Text=parts[0]; model.Text=parts[1];
+                status.Text="已配置 "+model.Text+"。地址不变时留空可沿用密钥。";
+            } else {
+                if(reply.StartsWith("OK ")) {
+                    key.Clear();
+                    if(action=="--ai-clear") provider.SelectedIndex=0;
+                    reply=reply.Substring(3);
+                }
+                status.Text=reply.Length==0 ? "尚未设置 AI 模型。请选择服务商，填写密钥。" : reply;
+            }
+        };
+        worker.RunWorkerAsync();
+    }
+
+    public AiDialog() {
+        AutoScaleMode=AutoScaleMode.Dpi;
+        Font=new Font("Microsoft YaHei UI",10);
+        Text="D2Buddy AI · AI 模型";
+        ClientSize=new Size(534,382);
+        FormBorderStyle=FormBorderStyle.FixedDialog;
+        MaximizeBox=MinimizeBox=false;
+        StartPosition=FormStartPosition.CenterParent;
+        Controls.Add(new Label {Text="服务商",Left=20,Top=23,Width=110});
+        provider=new ComboBox {Left=140,Top=20,Width=372,DropDownStyle=ComboBoxStyle.DropDownList};
+        provider.Items.AddRange(new[]{"DeepSeek","OpenAI","Ollama（本机）","自定义（兼容 OpenAI）"});
+        Controls.Add(provider);
+        url=Field("API 地址",64); model=Field("模型名称",108); key=Field("API Key",152);
+        key.UseSystemPasswordChar=true;
+        provider.SelectedIndexChanged+=delegate {
+            int i=provider.SelectedIndex;
+            url.Text=urls[i]; model.Text=models[i]; key.Clear();
+        };
+        provider.SelectedIndex=0;
+        Controls.Add(new Label {Left=20,Top=196,Width=494,Height=64,Text="请从服务商控制台复制密钥，本机 Ollama 可留空。模型名按账号可用列表填写。测试及对局分析会调用模型，可能产生费用。启用后自动发送问题和相关对局信息。"});
+        status=new Label {Left=20,Top=266,Width=494,Height=52,ForeColor=Color.DarkSlateBlue};
+        Controls.Add(status);
+        save=new Button {Text="测试并保存",Left=20,Top=329,Width=140,Height=34};
+        save.Click+=delegate {Run("--ai-save");};
+        clear=new Button {Text="清除配置",Left=176,Top=329,Width=120,Height=34};
+        clear.Click+=delegate {
+            if(MessageBox.Show(this,"删除已保存的模型设置和密钥？","清除配置",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes) Run("--ai-clear");
+        };
+        Controls.Add(save); Controls.Add(clear);
+        var done=new Button {Text="关闭",Left=412,Top=329,Width=100,Height=34,DialogResult=DialogResult.Cancel};
+        Controls.Add(done);
+        FormClosing+=delegate(object s,FormClosingEventArgs e){e.Cancel=busy;};
+        Shown+=delegate {Run("--ai-get");};
+    }
+}
+
 class SettingsDialog : Form {
+    readonly ComboBox read_aloud,local_vision,panel_side,panel_alpha,panel_font,panel_hold;
     readonly ComboBox coach, game, bracket, trigger;
     readonly TextBox wake, follow, endpoint;
     readonly CheckBox auto, barge;
@@ -55,7 +154,9 @@ class SettingsDialog : Form {
         values = parsed;
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Microsoft YaHei UI",10);
-        ClientSize = new Size(540,440);
+        ClientSize = new Size(540,644);
+        AutoScroll = true;
+        MaximumSize = Screen.FromControl(this).WorkingArea.Size;
         Text = "D2Buddy AI · 设置";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -104,13 +205,28 @@ class SettingsDialog : Form {
         else status.Text = "未下载，首次点击「语音教练」会自动下载";
         Controls.Add(status);
 
-        var save = new Button {Text="保存", Left=24, Top=390, Width=100, Height=32};
+        AddLabel("启动教练", 384, 24);
+        read_aloud = AddCombo(new[]{"中文播报（不开麦）","仅文字"}, 384, Convert.ToInt32(Val(values,"read_aloud","0")));
+        AddLabel("局势识别", 418, 24);
+        local_vision = AddCombo(new[]{"仅游戏数据","额外分析游戏画面（本地）"}, 418, Convert.ToInt32(Val(values,"local_vision","0")));
+        AddLabel("悬浮窗位置", 452, 24);
+        panel_side = AddCombo(new[]{"右上角","左上角"}, 452, Convert.ToInt32(Val(values,"panel_side","0")));
+        AddLabel("背景", 486, 24);
+        panel_alpha = AddCombo(new[]{"半透明","更透明","深色"}, 486, Convert.ToInt32(Val(values,"panel_alpha","0")));
+        AddLabel("提醒字号", 520, 24);
+        panel_font = AddCombo(new[]{"标准","大字"}, 520, Convert.ToInt32(Val(values,"panel_font","0")));
+        AddLabel("字幕保留", 554, 24);
+        panel_hold = AddCombo(new[]{"4 秒","8 秒","12 秒"}, 554, Convert.ToInt32(Val(values,"panel_hold","0")));
+        var save = new Button {Text="保存", Left=24, Top=594, Width=100, Height=32};
         save.Click += delegate { SaveSettings(); };
         Controls.Add(save);
-        var cancel = new Button {Text="取消", Left=132, Top=390, Width=80, Height=32};
+        var cancel = new Button {Text="取消", Left=132, Top=594, Width=80, Height=32};
         cancel.Click += delegate { DialogResult=DialogResult.Cancel; Close(); };
         Controls.Add(cancel);
-        remove = new Button {Text="清理语音模型", Left=390, Top=390, Width=120, Height=32};
+        var ai = new Button {Text="AI 模型…", Left=230, Top=594, Width=138, Height=32};
+        ai.Click += delegate { using(var dialog=new AiDialog()) dialog.ShowDialog(this); };
+        Controls.Add(ai);
+        remove = new Button {Text="清理语音模型", Left=390, Top=594, Width=120, Height=32};
         remove.Enabled = state != "missing";
         remove.Click += delegate {
             var result = MessageBox.Show(this,
@@ -154,6 +270,12 @@ class SettingsDialog : Form {
         string gameValue = gameCodes[game.SelectedIndex];
         string triggerValue = trigger.SelectedIndex==0 ? "open_mic_vad" : "wake_word";
         Arguments = string.Join(" ", new[]{
+            Setting("read_aloud", read_aloud.SelectedIndex.ToString()),
+            Setting("local_vision", local_vision.SelectedIndex.ToString()),
+            Setting("panel_side", panel_side.SelectedIndex.ToString()),
+            Setting("panel_alpha", panel_alpha.SelectedIndex.ToString()),
+            Setting("panel_font", panel_font.SelectedIndex.ToString()),
+            Setting("panel_hold", panel_hold.SelectedIndex.ToString()),
             Setting("coach_mode", coachValue),
             Setting("game_mode", gameValue),
             Setting("stats_bracket", bracket.SelectedIndex.ToString()),
@@ -189,7 +311,7 @@ class Desktop : Form {
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Microsoft YaHei UI",10);
         ClientSize = new Size(630,464);
-        Text = "D2Buddy AI  ·  本地文字教练";
+        Text = "D2Buddy AI  ·  智能对局教练";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -247,6 +369,23 @@ class Desktop : Form {
             try { Clipboard.SetText("-gamestateintegration"); Write("已复制，请保留原有启动选项。"); }
             catch (System.Runtime.InteropServices.ExternalException) { Write("剪贴板忙，请重试。"); }
         });
+        var roles = new ContextMenuStrip();
+        string[] positions = {"0  清除位置","1  优势路核心","2  中路","3  劣势路核心","4  游走辅助","5  保护辅助"};
+        for (int i=0; i<positions.Length; i++) {
+            string number = i.ToString();
+            roles.Items.Add(positions[i], null, delegate {
+                if (worker==null || currentMode!="watch") return;
+                try { worker.StandardInput.WriteLine(number); }
+                catch (IOException) { Write("教练连接已关闭。"); }
+                catch (InvalidOperationException) { Write("教练连接已关闭。"); }
+            });
+        }
+        var role = AddButton("本局位置 ▾",1,410,delegate {});
+        role.Click += delegate {
+            if (voiceMode) { Write("请直接说出位置，例如“我打三号位”。"); return; }
+            if (worker==null || currentMode!="watch") { Write("请先启动教练并进入游戏。"); return; }
+            roles.Show(role, new Point(0, role.Height));
+        };
         log.SetBounds(18,140,594,168);
         log.Multiline=true;
         log.ReadOnly=true;
@@ -351,6 +490,9 @@ class Desktop : Form {
     void Run(string args, string mode) {
         string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"app");
         var info = Info(root,args);
+#if !TEST_SETUP
+        if (mode=="setup") info.EnvironmentVariables["D2BUDDY_ACCOUNT_DIALOG"]="1";
+#endif
         var p = new Process {StartInfo=info, SynchronizingObject=this, EnableRaisingEvents=true};
         DataReceivedEventHandler receive=delegate(object sender, DataReceivedEventArgs e) {
             if(e.Data!=null) Write(e.Data);
@@ -378,7 +520,11 @@ class Desktop : Form {
             voice.Enabled=true;
             start.Text="启动教练";
             voice.Text="语音教练";
-            if (doneMode=="watch") Write("教练已停止。");
+            if (code==78 && (doneMode=="watch" || doneMode=="voice")) {
+                Write("请先连接 AI 模型，保存后再启动教练。");
+                using(var dialog=new AiDialog()) dialog.ShowDialog(this);
+            }
+            else if (doneMode=="watch") Write("教练已停止。");
             else if (doneMode=="voice") Write("语音教练已停止。");
             else if (code==0) {
                 Write("操作完成。");

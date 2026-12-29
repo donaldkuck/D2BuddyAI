@@ -170,7 +170,16 @@ impl AlertQueue {
             (self.pending.is_some() || self.active.is_some()) && ctx.invalidates_alert(data);
         let hp = |ctx: &GameContext| ctx.latest.as_ref().and_then(|s| s.status.health_pct);
         let previous_hp = hp(ctx);
-        let next = ctx.process_at(data, store, now).into_iter().next();
+        let next = ctx.process_at(data, store, now).into_iter().find(|turn| {
+            !ctx.local_only
+                || !(turn.needs_model()
+                    || matches!(
+                        turn.reply,
+                        Reply::Fight(
+                            FightCall::CheckTower | FightCall::Regroup | FightCall::Position(_)
+                        )
+                    ))
+        });
         // 跨入低血量档时取消其他提示，保留仍然有效的快速掉血提醒。
         let critical = matches!((previous_hp, hp(ctx)), (Some(26..), Some(..=25)));
         let stale = |ticket: &mut Ticket| {
@@ -201,6 +210,14 @@ impl AlertQueue {
             self.active = None;
         }
         stop
+    }
+
+    pub fn request(&mut self, ctx: &GameContext, turn: Turn, now: Instant) -> bool {
+        if self.pending.is_some() || self.active.is_some() {
+            return false;
+        }
+        self.pending = Some((Ticket::new(ctx, &turn, now), turn));
+        true
     }
 
     pub fn start(&mut self, ctx: &GameContext, now: Instant) -> Option<Turn> {

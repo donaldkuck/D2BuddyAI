@@ -738,7 +738,7 @@ async fn compare_rotation_answers_with_workspace_book() {
         let alert = r.take(301).expect("五分钟补刀提醒");
         let line = local(alert).await;
         println!("{hero} {line}");
-        assert!(line.contains("补刀比同位置样本少"));
+        assert!(line.contains("5分钟9刀") && line.contains("同位置样本"));
     }
 }
 
@@ -1551,4 +1551,88 @@ fn death_review_reads_only_the_last_recent_living_inventory() {
         assert_eq!(line.contains("魔杖"), !expected.is_empty(), "{line}");
         assert!(line.contains(expected), "{line}");
     }
+}
+
+#[tokio::test]
+async fn local_only_skips_routine_but_keeps_measurable_calls() {
+    let mut r = game();
+    r.ctx.local_only = true;
+    for t in [1, 175, 180, 195, 299] {
+        r.push(point(t, 9, 0, 90));
+        assert!(r.take(t).is_none(), "unexpected reminder at {t}");
+    }
+    r.ask("我打中单");
+    r.push(point(300, 9, 0, 90));
+    let farm = local(r.take(300).unwrap()).await;
+    assert!(
+        farm.contains("5分钟9刀") && farm.contains("少11刀"),
+        "{farm}"
+    );
+    r.finish(301);
+    r.push(point(375, 20, 0, 90));
+    let objective = local(r.take(375).unwrap()).await;
+    assert!(objective.contains("智慧之龛"), "{objective}");
+    r.finish(376);
+    r.push(point(380, 20, 0, 90));
+    assert!(r.take(380).is_none());
+    let answer = local(r.ask("请详细解释这套阵容的优缺点")).await;
+    assert!(answer.contains("需要 AI 模型"), "{answer}");
+}
+
+#[test]
+fn desktop_buttons_request_model_with_match_context() {
+    let mut r = game();
+    assert!(r.ctx.panel_question("i", &r.store, r.at(120)).is_none());
+    r.push(point(120, 17, 0, 90));
+    for (key, question) in [("i", "下一件装备"), ("f", "发育还是跟团")] {
+        let turn = r.ctx.panel_question(key, &r.store, r.at(120)).unwrap();
+        assert!(turn.needs_model());
+        assert!(turn.prompt.user.contains(question) && turn.prompt.user.contains("补刀17"));
+    }
+    assert!(r.ctx.panel_question("r", &r.store, r.at(120)).is_none());
+}
+
+#[tokio::test]
+#[ignore = "sends synthetic desktop tactical and equipment prompts to the configured HTTP model"]
+async fn desktop_tactics_with_text_model() -> Result<()> {
+    let (store, model) = review_model()?;
+    let mut r = game();
+    r.store = store;
+    r.push(point(370, 22, 2, 84));
+    r.ask("我打五号位");
+    r.push(point(375, 23, 2, 84));
+    let pending = r.take(375).expect("objective reminder");
+    let tactical = r.ctx.for_model(pending, &r.store);
+    let item = r.ctx.panel_question("i", &r.store, r.at(375)).unwrap();
+    for turn in [tactical, item] {
+        assert!(turn.needs_model());
+        let line = model.complete_chat(&turn.prompt).await?;
+        assert!(!line.trim().is_empty() && !line.contains("Mock教练"));
+        println!("[check] {line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_retired_items_and_contradictory_skill_claims() {
+    let mut r = game();
+    r.push(frame(READY));
+    let now = r.at(400);
+    let store = local_store();
+    let fallback = r.ctx.next_purchase(&store, now);
+    assert_eq!(r.ctx.checked_line("先买圆盾。", &store, now), fallback);
+    assert_eq!(
+        r.ctx.purchase_answer("not_an_item|提升输出", &store, now),
+        fallback
+    );
+    assert_eq!(
+        r.ctx.purchase_answer("blink|方便先手", &store, now),
+        "下一件优先闪烁匕首。方便先手"
+    );
+    assert!(!r
+        .ctx
+        .checked_line("你还没学技能", &store, now)
+        .contains("没学技能"));
+    let p = r.ctx.panel_question("i", &store, now).unwrap();
+    assert!(p.prompt.user.contains("earth_spirit_rolling_boulder 2级"));
 }

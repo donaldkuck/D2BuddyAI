@@ -12,6 +12,8 @@
 //! 控制台文本输出走通采集 -> 差分 -> 知识库 -> 提示 的完整数据闭环。
 
 mod coach;
+#[cfg(any(windows, target_os = "macos"))]
+mod desktop_llm;
 mod diagnostics;
 mod profile;
 #[cfg(feature = "replay")]
@@ -120,6 +122,8 @@ struct AppConfig {
     voice: d2buddy_voice::VoiceConfig,
     #[serde(default)]
     vision: d2buddy_vision::VisionConfig,
+    #[serde(skip)]
+    panel: settings::Panel,
 }
 
 fn default_gsi_port() -> u16 {
@@ -143,6 +147,7 @@ impl Default for AppConfig {
             llm: LlmConfig::default(),
             voice: d2buddy_voice::VoiceConfig::default(),
             vision: d2buddy_vision::VisionConfig::default(),
+            panel: Default::default(),
         }
     }
 }
@@ -221,7 +226,10 @@ fn parse_args() -> Result<Args> {
             "--watch-dota" => args.watch_dota = true,
             "--check-gsi" => args.check_gsi = true,
             "--print-gsi-cfg" => args.print_gsi_cfg = true,
-            "--desktop-setup" => { args.install_gsi_cfg = true; args.desktop_setup = true; }
+            "--desktop-setup" => {
+                args.install_gsi_cfg = true;
+                args.desktop_setup = true;
+            }
             "--desktop-status" => args.desktop_status = true,
             "--dashboard" => args.dashboard = true,
             "--open" => args.dashboard_open = true,
@@ -381,11 +389,14 @@ fn parse_args() -> Result<Args> {
     if args.dashboard_open && !args.dashboard {
         bail!("--open 需要与 --dashboard 一起使用");
     }
-    let utility = args.dashboard || args.desktop_status || args.export_diagnostics || args.check_update || args.download_update || args.voice_setup;
-    let management = utility
-        || args.settings_get
-        || !args.settings_set.is_empty()
-        || args.voice_models_remove;
+    let utility = args.dashboard
+        || args.desktop_status
+        || args.export_diagnostics
+        || args.check_update
+        || args.download_update
+        || args.voice_setup;
+    let management =
+        utility || args.settings_get || !args.settings_set.is_empty() || args.voice_models_remove;
     let voice_active = args.voice_tts_text.is_some()
         || args.voice_asr_wav.is_some()
         || args.voice_kws_test.is_some()
@@ -539,7 +550,40 @@ fn load_meta(explicit: Option<&Path>, configured: &str) -> Result<MetaStore> {
     )
 }
 
+#[derive(Debug)]
+struct MissingCoachModel;
+
+impl std::fmt::Display for MissingCoachModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("请先在「设置 → AI 模型」测试并保存，再启动教练。")
+    }
+}
+impl std::error::Error for MissingCoachModel {}
+
+fn desktop_coach(cfg: &LlmConfig) -> Result<Box<dyn TextLlm>> {
+    let model = make_llm(cfg);
+    if !model.available() {
+        return Err(MissingCoachModel.into());
+    }
+    Ok(model)
+}
+
 fn make_llm(cfg: &LlmConfig) -> Box<dyn TextLlm> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if profile::desktop_active() {
+        match desktop_llm::configured() {
+            Ok(Some(client)) => return Box::new(client),
+            Ok(None) if cfg.provider == "mock" => {
+                println!("请先在「设置 → AI 模型」测试并保存，再启动教练。");
+                return Box::new(UnconfiguredLlm);
+            }
+            Ok(None) => (),
+            Err(_) => {
+                eprintln!("无法读取系统凭据，请检查「设置 → AI 模型」");
+                return Box::new(UnconfiguredLlm);
+            }
+        }
+    }
     match cfg.provider.as_str() {
         "mock" => Box::new(MockLlm),
         "http" => {
@@ -561,6 +605,10 @@ fn make_llm(cfg: &LlmConfig) -> Box<dyn TextLlm> {
                     Box::new(llm)
                 }
                 Err(e) => {
+                    if profile::desktop_active() {
+                        eprintln!("[llm] 配置不可用，请打开「设置 → AI 模型」重新连接");
+                        return Box::new(UnconfiguredLlm);
+                    }
                     eprintln!("[llm] WARNING http 配置不可用（{e:#}），回退到 MockLlm（检查 config.toml 的 [llm] 与环境变量）");
                     Box::new(MockLlm)
                 }
@@ -965,6 +1013,14 @@ async fn run_voice_listen(
     let mut alert_started_at: Option<Instant> = None;
     let mut current_is_alert = false;
     let mut post_recorded = false;
+    let panel = if args.desktop_voice {
+        watch::overlay(&config.panel)
+    } else {
+        None
+    };
+    let captions = Arc::new(std::sync::Mutex::new(speech::Captions::default()));
+    let mut subtitle_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    let mut last_frame = None;
     let spoken = Arc::new(std::sync::Mutex::new(String::new()));
     let mut topic = None;
     let followup_window = std::time::Duration::from_secs(followup_secs);
@@ -976,6 +1032,7 @@ async fn run_voice_listen(
         config.practice_path.as_deref(),
         config.coach_mode,
     );
+    game_ctx.local_only = !llm.available();
     game_ctx.enable_dashboard(config.auto_dashboard);
     if gsi_rx.is_some() {
         println!("[gsi->voice] 已接入对局事件：关键节点将主动语音提醒，提问会带当前局势");
@@ -999,7 +1056,13 @@ async fn run_voice_listen(
                 active_question = Some(q);
                 Some(p)
             } else {
-                let p = alerts.start(&game_ctx, Instant::now());
+                let p = alerts.start(&game_ctx, Instant::now()).map(|turn| {
+                    if args.desktop_voice && !game_ctx.local_only {
+                        game_ctx.for_model(turn, store)
+                    } else {
+                        turn
+                    }
+                });
                 if p.is_some() {
                     quality.alert_started();
                     alert_started_at = Some(Instant::now());
@@ -1012,6 +1075,7 @@ async fn run_voice_listen(
                 turn.allow_clarification();
                 topic = turn.topic.take();
                 spoken.lock().unwrap().clear();
+                *captions.lock().unwrap() = Default::default();
                 let timing = active_question.as_ref().map(|q| q.timing);
                 let team = game_ctx.player_team();
                 let output = Output {
@@ -1022,15 +1086,26 @@ async fn run_voice_listen(
                         .as_deref()
                         .filter(|_| args.voice_input.is_some()),
                     slot: Some(player_slot.clone()),
+                    captions: panel.as_ref().map(|_| captions.clone()),
                     spoken: Some(spoken.clone()),
                 };
                 if wake_active {
                     wake_until =
                         Some(Instant::now() + std::time::Duration::from_secs(followup_secs));
                 }
+                let learned = game_ctx.has_learned_skill();
                 // 截图、LLM 和 TTS 都在可被插话取消的任务内。
                 respond_fut = Some(Box::pin(async move {
                     vision::observe(config, &mut turn, timing.is_some(), team.as_deref()).await;
+                    if args.desktop_voice && current_is_alert && turn.needs_model() {
+                        let line = llm.complete_chat(&turn.prompt).await?;
+                        if coach::invalid_item(&line, store)
+                            || (learned && coach::denies_skills(&line))
+                        {
+                            return Ok(());
+                        }
+                        turn = coach::Turn::local(line.replace("**", ""));
+                    }
                     voice_respond(pipeline, turn, llm, output, timing).await
                 }));
                 println!("[listen] 回答中（开口可打断）...");
@@ -1053,6 +1128,7 @@ async fn run_voice_listen(
                             quality.alert_cancelled();
                         }
                         current_is_alert = false;
+                        *captions.lock().unwrap() = Default::default();
                         let played = speech::interrupt(&player_slot);
                         if played && game_ctx.remember_question(topic.take(), &spoken.lock().unwrap(), Instant::now()+followup_window) && wake_active {
                             wake_until = Some(Instant::now()+followup_window);
@@ -1096,6 +1172,7 @@ async fn run_voice_listen(
             // 先消费同时就绪的状态变更，再允许识图、合成或送播继续。
             gsi = async { gsi_rx.as_mut().expect("guarded by if").recv().await }, if gsi_rx.is_some() => {
                 if let Some(payload) = gsi {
+                    last_frame = Some(Instant::now());
                     let epoch = game_ctx.dialogue_epoch;
                     let post = payload.map.as_ref().and_then(|m| m.game_state.as_deref()) == Some("DOTA_GAMERULES_STATE_POST_GAME");
                     if post && !post_recorded { quality.game_finished(); post_recorded = true; }
@@ -1121,6 +1198,7 @@ async fn run_voice_listen(
                             }
                         }
                         current_is_alert = false;
+                        *captions.lock().unwrap() = Default::default();
                         speech::interrupt(&player_slot);
                         topic = None;
                         println!("[coach] 局势已变，停止旧提醒或回答");
@@ -1136,9 +1214,21 @@ async fn run_voice_listen(
                     quality.alert_cancelled();
                 }
                 current_is_alert = false;
+                *captions.lock().unwrap() = Default::default();
                 speech::interrupt(&player_slot);
                 topic = None;
                 println!("[coach] 主动提醒已过期，停止播报");
+            }
+            _ = subtitle_tick.tick(), if panel.is_some() => {
+                let now = Instant::now();
+                let text = captions.lock().unwrap().current(now, config.panel.hold()).to_owned();
+                if !text.is_empty() || last_frame.is_some_and(|at| now.duration_since(at).as_secs() < 4) {
+                    if let Some(tx) = &panel {
+                        let mut state = game_ctx.panel_state(store, now, &text);
+                        if !text.is_empty() { state["advice"] = text.into(); }
+                        let _ = tx.try_send(state.to_string());
+                    }
+                }
             }
             res = async { respond_fut.as_mut().expect("guarded by if").await }, if respond_fut.is_some() => {
                 respond_fut = None;
@@ -1189,10 +1279,16 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
         if args.voice_bench {
             return run_voice_bench(args, config).await;
         }
+        let desktop_model = (args.desktop_voice && profile::desktop_active())
+            .then(|| desktop_coach(&config.llm))
+            .transpose()?;
         if args.voice_setup || args.desktop_voice {
             let dir = local_models_dir(args);
-            let wake = matches!(config.voice.trigger_mode, d2buddy_voice::TriggerMode::WakeWord)
-                .then(|| resolve_wake_word(config, args.wake_word.as_deref()));
+            let wake = matches!(
+                config.voice.trigger_mode,
+                d2buddy_voice::TriggerMode::WakeWord
+            )
+            .then(|| resolve_wake_word(config, args.wake_word.as_deref()));
             voice_models::ensure(&dir, wake.as_deref()).await?;
             if args.voice_setup && !args.desktop_voice {
                 println!("语音模型已就绪。桌面版可点击「语音教练」；命令行可用 --voice-listen --with-gsi。");
@@ -1333,6 +1429,7 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                     sink,
                     wav: args.output_wav.as_deref(),
                     slot: None,
+                    captions: None,
                     spoken: None,
                 },
                 None,
@@ -1341,7 +1438,7 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
         }
 
         if args.voice_listen {
-            let llm = make_llm(&config.llm);
+            let llm = desktop_model.unwrap_or_else(|| make_llm(&config.llm));
             let mut gsi_rx = None;
             if args.with_gsi {
                 let (tx, rx) = tokio::sync::mpsc::channel::<GsiPayload>(256);
@@ -1402,6 +1499,7 @@ async fn run_voice_mode(args: &Args, config: &AppConfig, store: &MetaStore) -> R
                         sink,
                         wav: args.output_wav.as_deref(),
                         slot: None,
+                        captions: None,
                         spoken: None,
                     },
                     None,
@@ -1490,6 +1588,7 @@ async fn run_live(config: &AppConfig, args: &Args, store: MetaStore) -> Result<(
         config.practice_path.as_deref(),
         config.coach_mode,
     );
+    ctx.local_only = !llm.available();
     ctx.enable_dashboard(config.auto_dashboard);
     let mut alerts = coach::AlertQueue::default();
     let mut output = None;
@@ -1598,6 +1697,7 @@ const FRAME_POSTGAME: &str = r#"{
 }"#;
 
 mod gsi_check;
+mod narration;
 mod steam_setup;
 mod watch;
 
@@ -1624,6 +1724,10 @@ async fn run_main() -> Result<()> {
         let wake = (cfg.voice.trigger_mode == d2buddy_voice::TriggerMode::WakeWord)
             .then(|| profile::wake_word_is_english(&cfg.voice.wake_word));
         let (state, bytes) = profile::voice_models_state(wake);
+        println!(
+            "voice_local_compiled={}",
+            u8::from(cfg!(feature = "voice-local"))
+        );
         println!("voice_models_status={state}");
         println!("voice_models_mb={}", bytes.div_ceil(1024 * 1024));
         return Ok(());
@@ -1660,7 +1764,9 @@ async fn run_main() -> Result<()> {
         }
         let path = diagnostics::export(&cfg, port, None)?;
         println!("诊断包已导出：{}", path.display());
-        println!("文件只含配置摘要、状态和计数，不含 API Key、Steam 账号或聊天原文，可发给开发者。");
+        println!(
+            "文件只含配置摘要、状态和计数，不含 API Key、Steam 账号或聊天原文，可发给开发者。"
+        );
         return Ok(());
     }
 
@@ -1816,9 +1922,28 @@ async fn run_main() -> Result<()> {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if profile::desktop_active() {
+        if let Some(action) = std::env::args()
+            .nth(1)
+            .filter(|a| matches!(a.as_str(), "--ai-get" | "--ai-save" | "--ai-clear"))
+        {
+            println!(
+                "{}",
+                desktop_llm::command(&action)
+                    .await
+                    .unwrap_or_else(|_| "操作失败，请检查系统凭据存储权限和输入内容".into())
+            );
+            return Ok(());
+        }
+    }
     diagnostics::install_panic_hook();
     let result = run_main().await;
     if let Err(error) = &result {
+        if error.is::<MissingCoachModel>() {
+            eprintln!("{error}");
+            std::process::exit(78);
+        }
         diagnostics::log(&format!("error: {error:#}"));
     }
     result

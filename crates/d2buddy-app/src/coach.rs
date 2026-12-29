@@ -38,6 +38,23 @@ use std::time::Instant;
 #[cfg(feature = "replay")]
 pub(super) use strategy::PlanKind;
 
+pub(super) fn invalid_item(text: &str, store: &MetaStore) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("圆盾")
+        || lower.contains("stout shield")
+        || lower.contains("stout_shield")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|id| id.starts_with("item_"))
+            .any(|id| !store.is_valid_item(id.trim_start_matches("item_")))
+}
+
+pub(super) fn denies_skills(text: &str) -> bool {
+    ["没学技能", "未学技能", "还没加点", "没有学习技能"]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+}
+
 const OPENING_TOPIC: &str = "开局如何对线和加点";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -50,6 +67,7 @@ pub(super) enum CoachMode {
 
 #[derive(Debug)]
 enum Reply {
+    Purchase,
     Model,
     LevelOrItem,
     Plan(strategy::Plan),
@@ -89,7 +107,7 @@ impl Turn {
         Some((plan.line.as_deref()?, plan.kind, plan.from_cases))
     }
 
-    fn local(line: String) -> Self {
+    pub(super) fn local(line: String) -> Self {
         Self {
             reply: Reply::Report(line.clone()),
             ..Self::plain(ChatPrompt::user_only(line))
@@ -163,6 +181,21 @@ impl Turn {
         }
     }
 
+    pub(super) fn is_purchase(&self) -> bool {
+        matches!(self.reply, Reply::Purchase)
+    }
+
+    pub(super) fn needs_model(&self) -> bool {
+        match &self.reply {
+            Reply::Purchase | Reply::Model | Reply::LevelOrItem | Reply::LaneLesson => true,
+            #[cfg(any(feature = "voice-local", test))]
+            Reply::Scene {
+                ask_cover: None, ..
+            } => true,
+            _ => false,
+        }
+    }
+
     pub async fn stream(
         &self,
         llm: &dyn d2buddy_llm::TextLlm,
@@ -175,7 +208,7 @@ impl Turn {
                 };
                 line.clone()
             }
-            Reply::Model | Reply::LevelOrItem | Reply::LaneLesson => {
+            Reply::Purchase | Reply::Model | Reply::LevelOrItem | Reply::LaneLesson => {
                 return llm.complete_chat_stream(&self.prompt, tx).await
             }
             Reply::Fight(call) => call.advice(),
@@ -508,6 +541,7 @@ pub(super) fn build_question_prompt(
 /// 对局上下文：持有核心状态机与最新快照，把 GSI 帧转成主动提醒 prompt。
 /// 事件经 TriggerFilter 冷却后至多每 25 秒一条（全局间隔），不会刷屏。
 pub(super) struct GameContext {
+    pub(super) local_only: bool,
     sm: StateMachine,
     coach_mode: CoachMode,
     strategy: strategy::Strategy,
@@ -563,6 +597,7 @@ impl GameContext {
     pub(super) fn new(mode_override: Option<String>) -> Self {
         Self {
             sm: StateMachine::new(TriggerConfig::default()),
+            local_only: false,
             coach_mode: CoachMode::default(),
             strategy: Default::default(),
             growth: Default::default(),
@@ -601,26 +636,185 @@ impl GameContext {
         }
     }
 
+    pub(super) fn purchase_answer(&self, text: &str, store: &MetaStore, now: Instant) -> String {
+        if let Some((id, why)) = text.split_once('|') {
+            let id = id.trim();
+            if store.is_valid_item(id) && !why.trim().is_empty() && !why.contains('|') {
+                if let Some(title) = build::label(id) {
+                    return self.checked_line(
+                        &format!("下一件优先{title}。{}", why.trim()),
+                        store,
+                        now,
+                    );
+                }
+            }
+        }
+        self.next_purchase(store, now)
+    }
+
+    pub(super) fn checked_line(&self, text: &str, store: &MetaStore, now: Instant) -> String {
+        if invalid_item(text, store) {
+            return self.next_purchase(store, now);
+        }
+        if self.has_learned_skill() && denies_skills(text) {
+            return self.farm_choice(store, now);
+        }
+        text.replace("**", "")
+    }
+
+    pub(super) fn has_learned_skill(&self) -> bool {
+        self.latest.as_ref().is_some_and(|s| {
+            s.status
+                .abilities
+                .iter()
+                .any(|a| a.level.is_some_and(|level| level > 0))
+        })
+    }
+
+    fn facts(&self, prompt: &mut ChatPrompt) {
+        if let Some(s) = &self.latest {
+            let learned = s
+                .status
+                .abilities
+                .iter()
+                .filter_map(|a| {
+                    let level = a.level.filter(|l| *l > 0)?;
+                    Some(format!("{} {}级", a.name.as_deref()?, level))
+                })
+                .collect::<Vec<_>>();
+            prompt.user.push_str(&format!("\n已确认学过的技能：{}。缺失不代表没学。不能推断剩余技能点、护甲或未观测到的威胁。只用中文装备名，禁止圆盾等已移除装备，不复述规则，最多两句共55字。",if learned.is_empty(){"未知".into()}else{learned.join("、")}));
+        }
+    }
+
+    pub(super) fn panel_question(
+        &self,
+        key: &str,
+        store: &MetaStore,
+        now: Instant,
+    ) -> Option<Turn> {
+        let s = self.latest.as_ref()?;
+        let hero = s.hero_name.as_deref().and_then(|id| store.hero(id));
+        if key == "r" {
+            if s.game_state.as_deref() != Some(STATE_POST_GAME) {
+                return None;
+            }
+            let mut prompt = build_postgame_chat_prompt(s, hero, store, self.sides().1);
+            prompt
+                .user
+                .push_str(&format!("\n本地复盘记录：{}", self.local_review()));
+            return Some(Turn::plain(prompt));
+        }
+        if s.hero_name.is_none() || s.game_state.as_deref() == Some(STATE_POST_GAME) {
+            return None;
+        }
+        let mut prompt = build_live_chat_prompt(s, hero, store, self.sides().1);
+        lanes::append_role(&mut prompt.user, self.lane);
+        let (question, hint) = match key {
+            "i" => (
+                "下一件装备优先买什么？只选一件，说明它具体解决哪项威胁，别把全价当成剩余合成价。",
+                self.next_purchase(store, now),
+            ),
+            "f" => (
+                "这波该发育还是跟团？先给结论，再说一个能让我改变选择的条件。",
+                self.farm_choice(store, now),
+            ),
+            _ => return None,
+        };
+        prompt.user.push_str(&format!(
+            "\n本地参考（不是新观测）：{hint}\n玩家问：{question}依据实测局势回答，未知信息不要猜，限两句中文。"
+        ));
+        self.facts(&mut prompt);
+        if key == "i" {
+            prompt.user.push_str("\n严格输出一行：装备英文内部代号|中文理由。代号必须在白名单中，理由中不提其他装备，不用 Markdown。");
+        }
+        let mut turn = Turn::plain(prompt);
+        if key == "i" {
+            turn.reply = Reply::Purchase;
+        }
+        turn.focus = Some(Focus::Scene);
+        Some(turn)
+    }
+
+    /// Keep the original alert ticket for expiry. Only tactical decisions go online.
+    pub(super) fn for_model(&self, mut turn: Turn, store: &MetaStore) -> Turn {
+        let Some(s) = self.latest.as_ref() else {
+            return turn;
+        };
+        match &turn.reply {
+            Reply::Plan(plan) if !matches!(plan.kind, strategy::PlanKind::Tower(_)) => {
+                let Some(hint) = &plan.line else { return turn };
+                let hero = s.hero_name.as_deref().and_then(|id| store.hero(id));
+                let mut prompt = build_live_chat_prompt(s, hero, store, self.sides().1);
+                strategy::guide(&mut prompt, Some(s), self.lane);
+                let recent = self
+                    .notes
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .rev()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !recent.is_empty() {
+                    prompt.user.push_str(&format!(
+                        "
+近期观测（首次见到不等于购买）{}",
+                        recent.join("；")
+                    ));
+                }
+                prompt.user.push_str(&format!(
+                    "
+本地候选思路（仅作参考，不能当成事实）：{hint}。结合本局实测信息独立判断，给一个具体行动、依据和改变计划的条件。不要复述候选、泛泛提醒或猜测视野外情况。限两句中文，60字以内。"
+                ));
+                turn.prompt = prompt;
+                turn.reply = Reply::Model;
+            }
+            Reply::Report(_) if s.game_state.as_deref() == Some(STATE_POST_GAME) => {
+                turn.reply = Reply::Model;
+            }
+            _ => (),
+        }
+        if turn.needs_model()
+            && !self.is_draft_phase()
+            && s.game_state.as_deref() != Some(STATE_POST_GAME)
+        {
+            self.facts(&mut turn.prompt);
+            turn.focus.get_or_insert(Focus::Scene);
+        }
+        turn
+    }
+
     pub(super) fn panel_compact(&self, now: Instant) -> bool {
         self.panel_focus.compact(now)
     }
 
     pub(super) fn training_line(&self, store: &MetaStore) -> String {
-        let Some(s) = self.latest.as_ref() else {return "还没收到对局数据。".into()};
-        if s.game_mode.as_deref() == Some("turbo") {return "极速模式不套用常规训练目标。".into()}
+        let Some(s) = self.latest.as_ref() else {
+            return "还没收到对局数据。".into();
+        };
+        if s.game_mode.as_deref() == Some("turbo") {
+            return "极速模式不套用常规训练目标。".into();
+        }
         if s.game_state.as_deref() == Some(STATE_POST_GAME) {
             return self.local_review().to_owned();
         }
-        let Some(hero) = s.hero_name.as_deref() else {return "等待确认英雄。".into()};
-        let Some(lane) = self.lane else {return "先输入 1 至 5 确认本局位置。".into()};
-        self.practice.training_line(hero, lane, store.patch_version())
+        let Some(hero) = s.hero_name.as_deref() else {
+            return "等待确认英雄。".into();
+        };
+        let Some(lane) = self.lane else {
+            return "请先确认本局位置。".into();
+        };
+        self.practice
+            .training_line(hero, lane, store.patch_version())
     }
 
     pub(super) fn local_review(&self) -> &str {
         if self.latest.as_ref().and_then(|s| s.game_state.as_deref()) != Some(STATE_POST_GAME) {
             return "还未收到本局结算，暂时没有赛后复盘。";
         }
-        self.growth.report.as_deref().unwrap_or("这局没有足够的观测记录，无法生成本地复盘。")
+        self.growth
+            .report
+            .as_deref()
+            .unwrap_or("这局没有足够的观测记录，无法生成本地复盘。")
     }
 
     pub(super) fn panel_state(
@@ -631,13 +825,16 @@ impl GameContext {
     ) -> serde_json::Value {
         let snapshot = self.latest.as_ref();
         if snapshot.and_then(|s| s.game_state.as_deref()) == Some(STATE_POST_GAME) {
-            let (summary, outlook, goal) = self.growth.recap.as_ref()
+            let (summary, outlook, goal) = self
+                .growth
+                .recap
+                .as_ref()
                 .map(|r| (r.summary.as_str(), r.outlook.as_str(), r.goal.as_str()))
                 .unwrap_or((self.local_review(), "—", "—"));
             return serde_json::json!({"clock":"赛后复盘","advice":summary,"outlook":outlook,"goal":goal,"compact":false});
         }
         let goal = match (self.lane, snapshot.and_then(|s| s.hero_name.as_deref())) {
-            (None, _) => "在联动终端输入 1–5 设置位置".into(),
+            (None, _) => "在 D2Buddy 主窗口点「本局位置」".into(),
             (Some(lane), Some(hero))
                 if snapshot.and_then(|s| s.game_mode.as_deref()) != Some("turbo") =>
             {
@@ -765,6 +962,17 @@ impl GameContext {
 
     #[cfg(any(feature = "voice-local", test))]
     pub(super) fn question(&mut self, text: &str, store: &MetaStore) -> Turn {
+        let turn = self.route_question(text, store);
+        if self.local_only && turn.needs_model() {
+            return Turn::local(
+                "这个问题需要 AI 模型。可以先问下一件买什么，或现在发育还是跟团。".into(),
+            );
+        }
+        turn
+    }
+
+    #[cfg(any(feature = "voice-local", test))]
+    fn route_question(&mut self, text: &str, store: &MetaStore) -> Turn {
         if self.latest.as_ref().and_then(|s| s.game_state.as_deref()) == Some(STATE_POST_GAME)
             && ["复盘这局", "这局复盘", "赛后复盘", "这局总结"]
                 .iter()
@@ -774,7 +982,10 @@ impl GameContext {
                 return Turn::local(line.clone());
             }
         }
-        if matches!(text.trim().trim_end_matches(['？','?','。']), "要带粉吗" | "要买粉吗" | "需要反隐吗" | "谁带反隐" | "我有反隐吗") {
+        if matches!(
+            text.trim().trim_end_matches(['？', '?', '。']),
+            "要带粉吗" | "要买粉吗" | "需要反隐吗" | "谁带反隐" | "我有反隐吗"
+        ) {
             return Turn::local(self.detection(store, Instant::now()));
         }
         if build::asks(text) {
@@ -840,11 +1051,11 @@ impl GameContext {
                 if strategy::asks_farm(text) {
                     return Turn::local(self.farm_choice(store, Instant::now()));
                 }
-                if let Some(line) = self.latest.as_ref().and_then(|s| {
-                    self.strategy
-                        .towers
-                        .answer(text, s, Instant::now(), false)
-                }) {
+                if let Some(line) = self
+                    .latest
+                    .as_ref()
+                    .and_then(|s| self.strategy.towers.answer(text, s, Instant::now(), false))
+                {
                     return Turn::local(line);
                 }
             }
@@ -1164,7 +1375,9 @@ impl GameContext {
             self.strategy.scores.observe(&snap, t, now);
         }
         self.strategy.towers.observe(payload, &snap, now);
-        let ready = self.growth.observe(&snap, self.latest.as_ref(), self.lane, now);
+        let ready = self
+            .growth
+            .observe(&snap, self.latest.as_ref(), self.lane, now);
         self.growth.track_pressure(&snap, &self.strategy);
         self.practice.observe(&snap, self.lane, died, ready);
         self.panel_focus.observe(&snap, now);
@@ -1191,11 +1404,16 @@ impl GameContext {
         });
         self.stash.clear();
         self.inventory_seen = payload.hero.as_ref().is_some_and(|hero| {
-            self.stash.extend(hero.items.iter()
-                .filter(|(k, _)| k.starts_with("stash"))
-                .filter_map(|(_, slot)| slot.name.as_deref())
-                .map(d2buddy_gsi::normalize_item_name));
-            hero.items.keys().any(|k| k.starts_with("slot") || k.starts_with("item"))
+            self.stash.extend(
+                hero.items
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("stash"))
+                    .filter_map(|(_, slot)| slot.name.as_deref())
+                    .map(d2buddy_gsi::normalize_item_name),
+            );
+            hero.items
+                .keys()
+                .any(|k| k.starts_with("slot") || k.starts_with("item"))
         });
         let previous = self.latest.replace(snap.clone());
         if !snap.all_draft_picks().is_empty() || !snap.draft_bans.is_empty() {
@@ -1228,7 +1446,7 @@ impl GameContext {
 
         if danger {
             self.sm.note_urgent(now);
-            println!("[coach] 血量快速下降，优先提示风险和可用手段");
+
             return vec![Turn::fight(
                 "血量快速下降".into(),
                 tactics::FightCall::Falling(tactics::defensive_option(&snap)),
@@ -1283,10 +1501,14 @@ impl GameContext {
             else {
                 return vec![];
             };
-            println!(
-                "[coach] 时机提醒: {desc} | {}",
-                d2buddy_core::summarize(&snap, hero_meta)
-            );
+            if self.local_only
+                && !lane_lesson
+                && (desc.contains("智慧之龛")
+                    || desc.contains("折磨者")
+                    || desc.starts_with("已到5分钟"))
+            {
+                return vec![Turn::local(desc)];
+            }
             #[cfg(any(feature = "voice-local", test))]
             if let Some(item) = budget {
                 return vec![Turn {
@@ -1350,10 +1572,6 @@ impl GameContext {
                 let core = matches!(event, GameEvent::ItemAcquired { item }
                 if d2buddy_core::is_core_item(hero_meta, item));
                 let badge = if core { " ★核心装备成型" } else { "" };
-                println!(
-                    "[event] {event:?}{badge} | {}",
-                    d2buddy_core::summarize(&snap, hero_meta)
-                );
                 if matches!(event, GameEvent::GameStateChanged { to, .. } if to == STATE_POST_GAME)
                 {
                     let mut prompt = build_postgame_chat_prompt(&snap, hero_meta, store, enemy);
@@ -1386,6 +1604,11 @@ impl GameContext {
                 let mut prompt = build_live_chat_prompt(&snap, hero_meta, store, enemy);
                 lanes::append_role(&mut prompt.user, self.lane);
                 if let GameEvent::UltimateReady { ability } = event {
+                    if self.local_only && self.tempo.safe_to_teach(&snap) {
+                        if let Some(skill) = matchups::ready_lesson(&snap, store, Some(ability)) {
+                            return Turn::local(format!("{}可用，{}", skill.title, skill.play));
+                        }
+                    }
                     matchups::append_skill_hint(&mut prompt, &snap, store, Some(ability));
                 }
                 let opening = matches!(event, GameEvent::GameStateChanged { to, .. }

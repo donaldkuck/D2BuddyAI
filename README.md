@@ -1,21 +1,25 @@
 # D2Buddy AI
 
-Dota 2 本地文字教练。通过游戏官方接口接收对局信息，在悬浮面板提示下一步行动。无需 API 密钥，不读取游戏内存，不代替玩家操作。
+Dota 2 智能对局教练。通过游戏官方接口接收对局信息，在悬浮面板提示下一步行动。桌面版需配置云端模型或本机 Ollama。不读取游戏内存，不代替玩家操作。
 
 ## 快速开始
 
 桌面预览版下载：[GitHub Releases](https://github.com/donaldkuck/D2BuddyAI/releases)。Windows 完整解压后打开 **D2Buddy.exe**，保留旁边的 `app` 文件夹。macOS 解压后将 **D2Buddy.app** 拖到「应用程序」并打开。桌面包内含教练、面板、看板模板和游戏资料，无需安装 Python、Rust 或其他开发工具。
 
 1. 首次使用请完全退出 Steam 和 Dota 2，打开 D2Buddy，点击 **一键配置**。应用会安装连接配置、自动识别当前 Steam 账号（多账号时优先识别最近登录的账号），并在修改前备份原配置。
-2. 重新打开 Steam，点击 **启动教练** 并进入一局游戏。看到「已收到游戏推送」就连接成功了。
+2. 在 **设置 → AI 模型** 中选择服务商，填写密钥并测试保存。本机 Ollama 可留空密钥。
+3. 重新打开 Steam，点击 **启动教练** 并进入一局游戏。看到「已收到游戏推送」就连接成功了。
 
 窗口打开时会自动显示连接状态清单，也可随时点击 **检查连接**。清单会逐项列出游戏连接配置、Steam 启动项、Steam/Dota 2 是否退出、教练端口和训练档案数量，并给出下一步提示。
 
+- 「启动教练」默认使用系统中文语音播报，不开麦克风，无需下载语音模型。没有中文语音包时回退到文字。在「设置」可选仅文字、悬浮窗左右位置、透明度、提醒字号和字幕保留时间（4 / 8 / 12 秒）。局势识别默认只用游戏推送，可选本机分析前台 Dota 2 窗口。画面不会上传，模型会收到本地分析出的文字摘要。
+- **本局位置**：启动文字教练并进入对局后，在 D2Buddy 主窗口点「本局位置」选择 1–5 号位，选 0 清除。语音教练可直接说“我打三号位”。
 - **成长看板**：直接根据本地训练档案生成并打开个人看板，不需要 Python。窗口内即可查看阵亡规律、练习目标和历史对局。
 - **导出诊断包**：生成只含版本、配置摘要、连接状态和本地计数的文本报告，不包含 API Key、Steam 账号、聊天原文或游戏原始帧，可手动发给开发者排查。
 - **检查更新**：主动联网检查 GitHub Releases。发现新版本时自动下载当前平台安装包到「下载」文件夹，并用发布页的 `SHA256SUMS.txt` 做 SHA-256 校验；校验失败会删除文件。不会在后台自动更新或上传数据。
-- **设置**：在窗口里切换大局/细节教练模式、游戏模式、段位参考、语音触发方式、唤醒词、追问窗口、句末静音、打断和自动看板。设置保存在用户数据目录的 `settings.toml`，不改写手工 `config.toml`，也不保存 API Key。可查看和清理已下载的本地语音模型。
-- **语音教练**：首次使用会按需下载约 500 MB 的本地离线语音模型（SenseVoice、Kokoro、Silero），不随安装包分发。下载支持断点续传、磁盘空间预检和 SHA-256 校验；如果在「设置」里选择唤醒词触发，还会自动下载对应中文或英文的 KWS 唤醒词模型（约 20–30 MB 压缩包）。之后可直接说“我最近为什么总死”“我最近有什么进步”“下局练什么”，教练会结合本地训练档案回答。模型下载完成后语音全程离线。
+- **设置**：在窗口里切换大局/细节教练模式、游戏模式、段位参考、语音触发方式、唤醒词、追问窗口、句末静音、打断和自动看板。设置保存在用户数据目录的 `settings.toml`，不改写手工 `config.toml`，也不在此文件里保存 API Key。可查看和清理已下载的本地语音模型。
+- **语音教练**：首次使用会按需下载约 500 MB 的本地离线语音模型（SenseVoice、Kokoro、Silero），不随安装包分发。下载支持断点续传、磁盘空间预检和 SHA-256 校验；如果在「设置」里选择唤醒词触发，还会自动下载对应中文或英文的 KWS 唤醒词模型（约 20–30 MB 压缩包）。之后可直接说“我最近为什么总死”“我最近有什么进步”“下局练什么”，教练会结合本地训练档案回答。模型下载完成后语音识别和合成在本地运行，使用云端 AI 时会向服务商发送问题和相关对局信息。
+- **Windows 手动下载语音模型**：如果应用下载中断，可用浏览器下载 [SenseVoice](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2) 和 [Kokoro](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2)，将两个原名压缩包放入 `%LOCALAPPDATA%\D2BuddyAI\models\_downloads`，无需解压。将 [silero_vad.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx) 放入 `%LOCALAPPDATA%\D2BuddyAI\models`。使用唤醒词时，将[中文](https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2)或[英文](https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2)唤醒词压缩包也放入 `_downloads`。缺少目录时手动创建，然后点击「语音教练」。
 - **复制启动选项**：无法自动识别账号或需要手动设置时使用。在 Steam 库右键 Dota 2 → 属性 → 通用，保留已有选项，在末尾用空格隔开追加 `-gamestateintegration`。已经有该选项就跳过。备份保存在原文件旁，文件名为 `localconfig.vdf.d2buddy-时间戳.bak`。
 
 **以后只需打开 D2Buddy，点击启动教练或语音教练。** 关闭窗口即停止联动，不会随登录启动。桌面版练习档案、设置、质量计数和日志保存在用户数据目录：macOS 为 `~/Library/Application Support/d2buddy-ai`，Windows 为 `%LOCALAPPDATA%\D2BuddyAI`。练习档案不保存 API Key、Steam 账号或聊天原文。
@@ -89,7 +93,9 @@ cargo build --locked --release -p d2buddy-app --features voice-local,voice-visio
 
 ## 接入真实文本 LLM（OpenAI 兼容接口）
 
-已实现 `HttpLlm`：POST `{base_url}/chat/completions`，支持非流式与 SSE 流式
+**桌面版**　打开「设置 → AI 模型」，选择 DeepSeek、OpenAI、本机 Ollama 或自定义兼容服务，核对模型名并填写 API Key，点击「测试并保存」。测试会发送一条短消息，可能产生费用。保存后重新启动教练即可生效。密钥保存在系统凭据存储中。地址不变可留空沿用密钥，换地址请重新填写。本机 Ollama 可免密钥。桌面文字和语音教练都需要可用的模型。未配置时启动会打开模型设置。对局中的战术分析会自动调用模型，云端服务可能按用量计费。紧急提醒在本地处理。
+
+**命令行**　已实现 `HttpLlm`：POST `{base_url}/chat/completions`，支持非流式与 SSE 流式
 （界面逐字打印，语音流水线可直接拿增量）。换供应商只改 `config.toml` 的 `[llm]`：
 
 ```bash

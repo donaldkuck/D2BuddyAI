@@ -1,6 +1,10 @@
 //! Edit only the direct LaunchOptions value under Steam/apps/570.
 use anyhow::{bail, ensure, Context, Result};
-use std::{fs, io::Write, path::{Path, PathBuf}};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 const FLAG: &str = "-gamestateintegration";
 const SCOPE: &[&str] = &[
@@ -149,14 +153,22 @@ pub(super) struct AccountCandidate {
 impl AccountCandidate {
     pub(super) fn label(&self) -> String {
         self.login.as_ref().map_or_else(
-            || format!("Steam 账号（尾号 {}）", &self.id[self.id.len().saturating_sub(4)..]),
+            || {
+                format!(
+                    "Steam 账号（尾号 {}）",
+                    &self.id[self.id.len().saturating_sub(4)..]
+                )
+            },
             |a| {
                 if !a.persona.is_empty() {
                     a.persona.clone()
                 } else if !a.account.is_empty() {
                     a.account.clone()
                 } else {
-                    format!("Steam 账号（尾号 {}）", &a.id[a.id.len().saturating_sub(4)..])
+                    format!(
+                        "Steam 账号（尾号 {}）",
+                        &a.id[a.id.len().saturating_sub(4)..]
+                    )
                 }
             },
         )
@@ -241,7 +253,10 @@ fn vdf_object(
             }
             VdfToken::Open => {
                 *pos += 1;
-                out.push((key.clone(), VdfValue::Object(vdf_object(tokens, pos, true)?)));
+                out.push((
+                    key.clone(),
+                    VdfValue::Object(vdf_object(tokens, pos, true)?),
+                ));
             }
             VdfToken::Close => return None,
         }
@@ -261,10 +276,9 @@ fn parse_loginusers(text: &str) -> Vec<SteamAccount> {
     let Some(root) = vdf_object(&tokens, &mut pos, false) else {
         return Vec::new();
     };
-    let Some((_, VdfValue::Object(users))) = root
-        .iter()
-        .find(|(key, value)| key.eq_ignore_ascii_case("users") && matches!(value, VdfValue::Object(_)))
-    else {
+    let Some((_, VdfValue::Object(users))) = root.iter().find(|(key, value)| {
+        key.eq_ignore_ascii_case("users") && matches!(value, VdfValue::Object(_))
+    }) else {
         return Vec::new();
     };
     users
@@ -273,7 +287,9 @@ fn parse_loginusers(text: &str) -> Vec<SteamAccount> {
             let VdfValue::Object(fields) = value else {
                 return None;
             };
-            let flag = |name| field(fields, name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let flag = |name| {
+                field(fields, name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            };
             Some(SteamAccount {
                 id: id.clone(),
                 persona: field(fields, "PersonaName")
@@ -305,6 +321,7 @@ fn matches_account_folder(login_id: &str, folder: &str) -> bool {
 pub(super) fn account_candidates() -> Vec<AccountCandidate> {
     let mut out: Vec<AccountCandidate> = Vec::new();
     for root in d2buddy_gsi::steam_root_candidates() {
+        let root = root.canonicalize().unwrap_or(root);
         let logins = fs::read_to_string(root.join("config/loginusers.vdf"))
             .map(|text| parse_loginusers(&text))
             .unwrap_or_default();
@@ -364,13 +381,47 @@ pub(super) fn selected_account() -> Option<AccountCandidate> {
     active_index(&candidates).map(|i| candidates[i].clone())
 }
 
+#[cfg(windows)]
+fn confirm_account(candidates: &[AccountCandidate]) -> Result<usize> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(owner: isize, text: *const u16, title: *const u16, flags: u32) -> i32;
+    }
+    let title: Vec<u16> = "D2Buddy · 选择 Steam 账号\0".encode_utf16().collect();
+    for (i, candidate) in candidates.iter().enumerate() {
+        let prompt = format!(
+            "账号 {}/{}    {}\nuserdata 目录编号：{}\n{}\n\n为此账号添加 Dota 2 启动选项吗？\n选「否」跳过此账号，选「取消」停止配置。\0",
+            i + 1, candidates.len(), candidate.label().replace(char::is_control, " "), candidate.id,
+            candidate.file.display()
+        );
+        let text: Vec<u16> = prompt.encode_utf16().collect();
+        // SAFETY: both UTF-16 buffers are NUL terminated and live until the dialog closes.
+        // MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3 | MB_SETFOREGROUND
+        match unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10223) } {
+            6 => return Ok(i),
+            7 => continue,
+            0 => return Err(std::io::Error::last_os_error().into()),
+            _ => break,
+        }
+    }
+    bail!("未选择账号，未修改 Steam 启动选项")
+}
+
 pub(super) fn configure() -> Result<()> {
     let candidates = account_candidates();
     ensure!(
         !candidates.is_empty(),
         "未找到 Steam 账号配置，请先启动一次 Steam 和 Dota 2 后再试"
     );
-    let Some(index) = active_index(&candidates) else {
+    let selected = active_index(&candidates);
+    #[cfg(windows)]
+    let selected = match selected {
+        None if std::env::var("D2BUDDY_ACCOUNT_DIALOG").as_deref() == Ok("1") => {
+            Some(confirm_account(&candidates)?)
+        }
+        other => other,
+    };
+    let Some(index) = selected else {
         bail!(
             "检测到 {} 个 Steam 账号，但无法确定当前账号。请先启动一次 Steam 并完全退出后重试；仍不行请用「复制启动选项」手动设置",
             candidates.len()
@@ -452,8 +503,26 @@ mod tests {
         ];
         assert_eq!(active_index(&list), Some(1));
         let tied = vec![
-            candidate("1", Some(SteamAccount { id: "1".into(), most_recent: true, timestamp: 5, persona: String::new(), account: String::new() })),
-            candidate("2", Some(SteamAccount { id: "2".into(), most_recent: true, timestamp: 5, persona: String::new(), account: String::new() })),
+            candidate(
+                "1",
+                Some(SteamAccount {
+                    id: "1".into(),
+                    most_recent: true,
+                    timestamp: 5,
+                    persona: String::new(),
+                    account: String::new(),
+                }),
+            ),
+            candidate(
+                "2",
+                Some(SteamAccount {
+                    id: "2".into(),
+                    most_recent: true,
+                    timestamp: 5,
+                    persona: String::new(),
+                    account: String::new(),
+                }),
+            ),
         ];
         assert_eq!(active_index(&tied), None);
         assert_eq!(active_index(&list[..1]), Some(0));

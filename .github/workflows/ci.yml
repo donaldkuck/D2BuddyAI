@@ -66,7 +66,7 @@ jobs:
       - name: Build and smoke test Windows desktop
         if: runner.os == 'Windows'
         run: |
-          cargo build --locked --release -p d2buddy-app --features voice-local
+          cargo build --locked --release -p d2buddy-app --features voice-local,voice-vision
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/package_windows.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -83,7 +83,7 @@ jobs:
       - name: Package macOS desktop
         if: runner.os == 'macOS'
         run: |
-          cargo build --locked --release -p d2buddy-app --features voice-local
+          cargo build --locked --release -p d2buddy-app --features voice-local,voice-vision
           python3 scripts/package_macos.py
           python3 scripts/package_macos.py
 

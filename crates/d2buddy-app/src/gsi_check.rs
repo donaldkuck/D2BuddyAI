@@ -200,7 +200,7 @@ pub fn desktop_status(port: u16, practice_count: Option<usize>) -> Result<()> {
         None if s.accounts > 0 => (
             "待办",
             format!(
-                "检测到 {} 个 Steam 账号，无法判断当前账号；请手动复制启动选项",
+                "检测到 {} 个 Steam 账号，无法判断当前账号，请在 Steam 属性中核对 -gamestateintegration，已有则可直接启动教练",
                 s.accounts
             ),
         ),

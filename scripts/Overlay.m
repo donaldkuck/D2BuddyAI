@@ -14,11 +14,21 @@ static NSDictionary *latest;
 static double received;
 static BOOL hidden, leftSide, forceCompact;
 static int opacityStep;
+static void applyOpacity(void) {
+    const CGFloat alpha[] = {.55, .35, .80};
+    panel.contentView.layer.backgroundColor =
+        [NSColor colorWithSRGBRed:.045 green:.085 blue:.13 alpha:alpha[opacityStep]].CGColor;
+}
 
 static NSTextField *label(NSString *title, int x, int y, int width, int size, int lines, NSColor *color) {
     NSTextField *field = [NSTextField wrappingLabelWithString:title];
     field.font = [NSFont systemFontOfSize:size weight:size >= 15 ? NSFontWeightSemibold : NSFontWeightMedium];
     field.textColor = color;
+    NSShadow *shadow = [NSShadow new];
+    shadow.shadowColor = [NSColor.blackColor colorWithAlphaComponent:.95];
+    shadow.shadowOffset = NSMakeSize(0, -1);
+    shadow.shadowBlurRadius = 2;
+    field.shadow = shadow;
     field.maximumNumberOfLines = lines;
     field.cell.truncatesLastVisibleLine = YES;
     int height = (size + 6) * lines;
@@ -88,7 +98,7 @@ static void refresh(void) {
         status.textColor = NSColor.systemOrangeColor;
         advice.stringValue = latest ? @"等待恢复连接" : @"已就绪，等待对局数据";
         outlook.stringValue = @"—";
-        goal.stringValue = @"在联动终端输入 1–5 设置位置";
+        goal.stringValue = @"在 D2Buddy 主窗口点「本局位置」";
     }
 }
 
@@ -101,7 +111,7 @@ static void update(NSData *line) {
         else if ([cmd isEqual:@"compact"]) forceCompact = !forceCompact;
         else if ([cmd isEqual:@"opacity"]) {
             opacityStep = (opacityStep + 1) % 3;
-            panel.alphaValue = 1.0 - .15 * opacityStep;
+            applyOpacity();
         } else return;
         followGame();
     } else {
@@ -131,7 +141,11 @@ int main(int argc, char **argv) {
         panel.contentView.wantsLayer = YES;
         CALayer *layer = panel.contentView.layer;
         layer.cornerRadius = 14;
-        layer.backgroundColor = [NSColor colorWithSRGBRed:.045 green:.085 blue:.13 alpha:.91].CGColor;
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        leftSide = [env[@"D2_PANEL_SIDE"] boolValue];
+        opacityStep = [env[@"D2_PANEL_ALPHA"] intValue];
+        if (opacityStep < 0 || opacityStep > 2) opacityStep = 0;
+        applyOpacity();
         layer.borderWidth = 1;
         layer.borderColor = [NSColor.whiteColor colorWithAlphaComponent:.15].CGColor;
         mint = [NSColor colorWithSRGBRed:.44 green:.92 blue:.78 alpha:1];
@@ -139,7 +153,7 @@ int main(int argc, char **argv) {
         label(@"D2BUDDY",16,13,80,12,1,mint);
         status = label(@"",100,13,192,12,1,mint);
         status.alignment = NSTextAlignmentRight;
-        advice = label(@"",16,42,276,15,3,NSColor.whiteColor);
+        advice = label(@"",16,39,276,[env[@"D2_PANEL_FONT"] boolValue] ? 18 : 15,3,NSColor.whiteColor);
         label(@"局势",16,113,36,12,1,muted);
         outlook = label(@"",54,112,239,13,3,NSColor.whiteColor);
         label(@"训练",16,175,36,12,1,muted);
@@ -169,12 +183,12 @@ int main(int argc, char **argv) {
             update([@"compact\n" dataUsingEncoding:NSUTF8StringEncoding]);
             update([@"opacity\n" dataUsingEncoding:NSUTF8StringEncoding]);
             assert(NSMinX(placement(wide)) == -1902 && placement(wide).size.height == 112);
-            assert(fabs(panel.alphaValue - .85) < .01);
+            assert(panel.alphaValue == 1 && fabs(CGColorGetAlpha(layer.backgroundColor) - .35) < .01);
             update([@"side\n" dataUsingEncoding:NSUTF8StringEncoding]);
             update([@"compact\n" dataUsingEncoding:NSUTF8StringEncoding]);
             for (int i=0; i<2; i++) update([@"opacity\n" dataUsingEncoding:NSUTF8StringEncoding]);
             assert(NSMaxX(placement(wide)) == -18 && placement(wide).size.height == 218);
-            assert(panel.alphaValue == 1 && hidden);
+            assert(panel.alphaValue == 1 && hidden && fabs(CGColorGetAlpha(layer.backgroundColor) - .55) < .01);
             NSMutableDictionary *busy = latest.mutableCopy;
             busy[@"compact"] = @YES;
             update([NSJSONSerialization dataWithJSONObject:busy options:0 error:nil]);

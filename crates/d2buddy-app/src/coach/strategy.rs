@@ -25,7 +25,6 @@ pub(super) fn wants_plan(text: &str) -> bool {
         && (conversion::about_fights(text) || has("大局 运营 节奏 下一波去哪 下一步去哪 该去哪 去哪里 该做什么 干嘛 干什么 做点什么 带线 抱团 转线 转边 换资源 守塔 推塔 收线 打盾 控符 游走 换路 留线 第一晚 第一个夜晚"))
 }
 
-#[cfg(any(feature = "voice-local", test))]
 pub(super) fn guide(prompt: &mut ChatPrompt, s: Option<&GameSnapshot>, lane: Option<Lane>) {
     prompt.system.push_str("这次讲大局，规划接下来一两波兵。按玩家分工给一个优先目标和改变计划的条件。\
         从兵线、集合、视野、资源和装备进度里只选最相关的依据。没有路线证据就教玩家怎么选路，不指定哪条路，不假定仍在对线。\
@@ -280,6 +279,9 @@ impl GameContext {
         let mut from_cases = false;
         let line = if s.alive == Some(false) {
             let left = s.status.respawn_seconds?;
+            if self.local_only && !state.towers.base_under_attack(now) {
+                return None;
+            }
             if !(5..=12).contains(&(t - state.died_at?)) || left < 10 {
                 return None;
             }
@@ -301,7 +303,12 @@ impl GameContext {
             }
             state.last_death = Some((t, advice));
             kind = PlanKind::Respawn;
-            advice.into()
+            if self.local_only {
+                let (lane, building) = state.towers.current(now)?;
+                format!("己方{lane}{building}正在掉血，你还有{left}秒复活，提醒队友先清兵。")
+            } else {
+                advice.into()
+            }
         } else if !self.tempo.safe_to_plan(s)
             || state
                 .participation
@@ -326,18 +333,27 @@ impl GameContext {
             .as_ref()
             .filter(|_| state.last_conversion.is_none_or(|a| t - a >= 150))
         {
+            let case = state
+                .scores
+                .advice(s, store, now, support, a.last > a.start);
+            if self.local_only
+                && (s.status.health_pct.is_none_or(|hp| hp <= 40)
+                    || (case.is_none() && !Gear::Aegis.equipped(s)))
+            {
+                state.participation = None;
+                return None;
+            }
             state.last_conversion = Some(t);
             if s.status.health_pct.is_some_and(|hp| hp <= 40) {
                 kind = PlanKind::Regroup;
                 "交战结束后，先和队友分好谁接线、谁补给，再约下一波集合。".into()
-            } else if let Some((goal, advice)) =
-                state
-                    .scores
-                    .advice(s, store, now, support, a.last > a.start)
-            {
+            } else if let Some((goal, advice)) = case {
                 from_cases = true;
                 kind = goal;
                 advice.into()
+            } else if self.local_only {
+                kind = PlanKind::CarryAegis;
+                "你身上有盾。等兵线和队友到塔下再上前点塔。".into()
             } else if a
                 .before
                 .zip(s.team_scores)
@@ -361,7 +377,7 @@ impl GameContext {
                 kind = PlanKind::Push;
                 "交战结束后先看兵线。先接没人管的安全线，队友能靠过来再一起往前带。".into()
             }
-        } else if t < 35 {
+        } else if !self.local_only && t < 35 {
             match self.lane {
                 None => {
                     topic = Some(OPENING.to_owned());
@@ -371,7 +387,7 @@ impl GameContext {
                 Some(_) if support => "对线优先保搭档吃经验，等他能单站再考虑游走。".into(),
                 Some(_) => "对线先把兵线留在安全侧，给辅助留出游走的机会。".into(),
             }
-        } else if (175..=195).contains(&t) {
+        } else if !self.local_only && (175..=195).contains(&t) {
             if support {
                 "下一波看搭档能不能单站。能就和中路商量游走，不能就先护线。".into()
             } else {
@@ -389,7 +405,8 @@ impl GameContext {
             {
                 kind = gear;
                 advice
-            } else if state.last_rally.is_none_or(|last| t - last >= 120)
+            } else if !self.local_only
+                && state.last_rally.is_none_or(|last| t - last >= 120)
                 && s.status.main_items.iter().any(|id| {
                     !p.items.contains(id)
                         && is_core_item(hero, id)
@@ -402,7 +419,9 @@ impl GameContext {
                 } else {
                     "关键装到手，下一波看哪路有兵线和队友，优先围绕那座塔集合。".into()
                 }
-            } else if matches!((p.hero_level, s.hero_level), (Some(1..=5), Some(6))) {
+            } else if !self.local_only
+                && matches!((p.hero_level, s.hero_level), (Some(1..=5), Some(6)))
+            {
                 "到六级了。先看大招和队友能否配合，再决定要不要转线。".into()
             } else {
                 // 仅提醒对话中已经明确选定的装备，沿用预算变化和撤销检查。
@@ -452,15 +471,24 @@ fn farm_plan(s: &GameSnapshot, lane: Option<Lane>, store: &MetaStore, t: i64) ->
     if role.support() || s.last_hits? >= sample.as_ref()?.lower {
         return None;
     }
+    let hits = s.last_hits?;
+    let lower = sample.as_ref()?.lower;
+    let prefix = format!(
+        "{}分钟{hits}刀，比同位置样本下四分位少{}刀。",
+        t / 60,
+        lower - hits
+    );
     if t < 600 {
         if let Some(stats) = super::rotations::lookup(s, lane, store) {
             return Some(format!(
-                "补刀比同位置样本少。{}",
+                "{prefix}{}",
                 super::rotations::priority(stats, role)
             ));
         }
     }
-    Some("补刀比同位置样本少，下一波先找安全线补发育，队友能接线再转场。".into())
+    Some(format!(
+        "{prefix}下一波优先收塔前兵补发育，没人接线就别转场。"
+    ))
 }
 
 /// 只回答明确的二选一。没有队友位置和交战距离，不能断言赶得上。

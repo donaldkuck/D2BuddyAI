@@ -1,5 +1,6 @@
 /target
 /models/
+/poc-samples/coach-rate/
 /scripts/.cache_stats/
 config.toml
 /practice.toml
